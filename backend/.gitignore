@@ -1,0 +1,11 @@
+.env
+.data/
+*.db
+.cache/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.venv312/
+.packages/
+*.py[cod]

@@ -1,0 +1,174 @@
+import io
+import stat
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
+
+from app.agents.models import make_agent
+from app.agents.router import RouteResult
+from app.agents.team import _redact_rg_lines
+from app.auth import AuthContext, issue_key, list_keys, revoke_key, verify_and_record
+from app.config import get_settings
+from app.repo.indexer import index_repo
+from app.repo.loader import get_repo, ingest_zip
+from app.repo.static_checks import (
+    SecretRedactor,
+    StaticReport,
+    run_static_checks,
+)
+from app.schemas import Finding, Severity
+
+FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "mini_buggy"
+
+
+def _zip_fixture() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in FIXTURE_ROOT.rglob("*"):
+            if path.is_file():
+                archive.write(path, path.relative_to(FIXTURE_ROOT).as_posix())
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("API_KEY_DB", str(tmp_path / "api.db"))
+    monkeypatch.setenv("REPO_CACHE_DIR", str(tmp_path / "repos"))
+    monkeypatch.setenv("MAX_ZIP_MB", "1")
+    monkeypatch.setenv("MAX_REPO_BYTES", "2000000")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_api_keys_are_hashed_and_revocable(isolated_settings: None) -> None:
+    key_id, raw_key = issue_key("test")
+    assert raw_key not in str(list_keys())
+    assert verify_and_record(raw_key, "/v1/health") == key_id
+    assert revoke_key(key_id)
+    with pytest.raises(HTTPException) as error:
+        verify_and_record(raw_key, "/v1/health")
+    assert error.value.status_code == 401
+
+
+def test_zip_path_traversal_and_symlinks_are_rejected(isolated_settings: None) -> None:
+    traversal = io.BytesIO()
+    with zipfile.ZipFile(traversal, "w") as archive:
+        archive.writestr("../escape.py", "print('no')")
+    with pytest.raises(ValueError, match="Unsafe ZIP path"):
+        ingest_zip(traversal.getvalue())
+
+    symlink = io.BytesIO()
+    with zipfile.ZipFile(symlink, "w") as archive:
+        info = zipfile.ZipInfo("link.py")
+        info.create_system = 3
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(info, "../outside.py")
+    with pytest.raises(ValueError, match="symlink"):
+        ingest_zip(symlink.getvalue())
+
+
+def test_secret_redaction_masks_exact_secret_lines() -> None:
+    redactor = SecretRedactor(secret_lines={"src/key.py": {3}})
+    text = "first = 1\nAPI_KEY = 'visible-secret-value'\nlast = 2"
+    masked = redactor.redact_file(text, "src/key.py", 2)
+    assert "visible-secret-value" not in masked
+    assert "[REDACTED SECRET LINE]" in masked
+
+
+def test_bounded_rg_results_mask_gitleaks_lines(isolated_settings: None) -> None:
+    repo = ingest_zip(_zip_fixture())
+    report = StaticReport(
+        [],
+        [],
+        [],
+        SecretRedactor(secret_lines={"buggy.py": {3}}),
+    )
+    safe = _redact_rg_lines(
+        ["buggy.py:3: API_TOKEN = 'ghp_0123456789abcdef0123456789abcdef0123'"],
+        report,
+        repo,
+    )
+    assert "ghp_0123456789abcdef" not in safe[0]
+
+
+def test_ast_finds_nested_loops_and_recursion(isolated_settings: None) -> None:
+    repo = ingest_zip(_zip_fixture())
+    index = index_repo(repo)
+    if any("native parser import failed" in reason for reason in index.skipped):
+        pytest.skip("Tree-sitter native extension is blocked by local application control")
+    assert not index.skipped
+    assert any("Nested iteration" in finding.explanation for finding in index.findings)
+    assert any("calls itself" in finding.explanation for finding in index.findings)
+    assert index.symbols["buggy.py"]
+
+
+def test_static_report_is_cached_and_secret_evidence_is_masked(
+    isolated_settings: None,
+) -> None:
+    repo = ingest_zip(_zip_fixture())
+    first = run_static_checks(repo)
+    second = run_static_checks(get_repo(repo.repo_id))
+    assert not first.cache_hit
+    assert second.cache_hit
+    assert all("ghp_0123456789abcdef" not in f.evidence_snippet for f in first.findings)
+    assert "ghp_0123456789abcdef" not in (repo.root.parent / "static_report.json").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_findings_require_all_citation_fields() -> None:
+    with pytest.raises(ValidationError):
+        Finding(
+            file="file.py",
+            line_start=1,
+            line_end=1,
+            severity=Severity.HIGH,
+            explanation="Missing evidence",
+        )
+
+
+@pytest.mark.parametrize("provider", ["gemini", "groq", "openrouter"])
+async def test_byok_agent_configuration(provider: str) -> None:
+    auth = AuthContext("test", provider, SecretStr("fake-local-provider-key"))
+    agent, plan = make_agent(RouteResult, auth, "router", "Classify only.")
+    try:
+        assert type(agent).__name__ == "Agent"
+        assert plan.names[0].startswith(f"{provider}:")
+    finally:
+        await plan.close()
+
+
+def test_api_health_auth_and_ingest_smoke(isolated_settings: None) -> None:
+    from app.main import app
+
+    key_id, raw_key = issue_key("smoke")
+    assert key_id
+    with TestClient(app) as client:
+        assert client.get("/v1/health").json() == {"status": "ok"}
+        assert client.get("/docs").status_code == 200
+        denied = client.post("/v1/repos/ingest")
+        assert denied.status_code == 401
+        response = client.post(
+            "/v1/repos/ingest",
+            headers={"X-API-Key": raw_key},
+            files={"file": ("mini_buggy.zip", _zip_fixture(), "application/zip")},
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["file_count"] == 3
+        assert result["repo_id"]
+        assert result["telemetry"]["llm_calls"] == 0
+        no_provider = client.post(
+            "/v1/agent/ask",
+            headers={"X-API-Key": raw_key},
+            json={"repo_id": result["repo_id"], "query": "Review buggy.py"},
+        )
+        assert no_provider.status_code == 503
+        error = no_provider.json()["detail"]
+        assert error["telemetry"]["llm_calls"] == 0
