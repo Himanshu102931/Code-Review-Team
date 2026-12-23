@@ -98,6 +98,22 @@ function getErrorMessage(payload: unknown): string {
   return "The request failed. Check the API address and credentials.";
 }
 
+function requestErrorMessage(error: unknown, fallback: string, apiBase: string): string {
+  if (error instanceof TypeError) {
+    let address = "the configured API address";
+    try {
+      address = new URL(apiBase).origin;
+    } catch {
+      // Keep a useful setup message when the address itself is malformed.
+    }
+    return `Could not reach ${address}. Start the backend and check the API address and CORS settings.`;
+  }
+  if (error instanceof SyntaxError) {
+    return "The API returned an unreadable response. Check the API address and backend logs.";
+  }
+  return error instanceof Error ? error.message : fallback;
+}
+
 function severityRank(severity: Severity): number {
   return { critical: 0, high: 1, medium: 2, low: 3, info: 4 }[severity];
 }
@@ -172,7 +188,7 @@ export default function App() {
       await refreshSessions(headers());
       setHistoryOpen(true);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not load session history.");
+      setError(requestErrorMessage(caught, "Could not load session history.", apiBase));
     } finally {
       setHistoryBusy(false);
     }
@@ -202,7 +218,7 @@ export default function App() {
       setHistoryOpen(false);
       setStep("");
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not load this conversation.");
+      setError(requestErrorMessage(caught, "Could not load this conversation.", apiBase));
       setStep("");
     } finally {
       setBusy(false);
@@ -241,7 +257,7 @@ export default function App() {
       setTelemetry(data.telemetry);
       setStep("");
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Repository ingestion failed.");
+      setError(requestErrorMessage(caught, "Repository ingestion failed.", apiBase));
       setStep("");
     } finally {
       setBusy(false);
@@ -317,7 +333,7 @@ export default function App() {
       }
       setStep("");
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Review request failed.");
+      setError(requestErrorMessage(caught, "Review request failed.", apiBase));
       setStep("");
     } finally {
       setBusy(false);

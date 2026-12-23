@@ -13,7 +13,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.repo.indexer import index_repo
+from app.repo.indexer import RepoIndex, index_repo
 from app.repo.loader import IngestedRepo
 from app.schemas import Finding, Severity
 
@@ -607,7 +607,10 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
         semgrep_future = pool.submit(_run_group, _semgrep_tool, repo, redactor)
         index_future = pool.submit(index_repo, repo)
         groups = [python_future.result(), js_future.result(), semgrep_future.result()]
-        index = index_future.result()
+        try:
+            index = index_future.result()
+        except Exception as error:  # a broken native parser must not abort repository ingestion
+            index = RepoIndex([], [f"tree-sitter: index failed ({type(error).__name__})"], {})
 
     findings = secret_findings + [finding for group in groups for finding in group[0]]
     ran = secret_ran + [name for group in groups for name in group[1]]
