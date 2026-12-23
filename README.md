@@ -30,6 +30,10 @@ npm run dev
 
 Open `http://localhost:3000`, enter the service API key created above, then submit a public GitHub URL or ZIP file. The service API key and optional provider key are held in page memory and sent to the configured API address. For a remote backend, set `CORS_ORIGINS` in `backend/.env` to include the web client origin.
 
+## Screenshots
+
+<!-- Add a screenshot of a real, connected review workspace after a live run. -->
+
 ## Repository limits and safety
 
 The service treats submitted repositories as untrusted input and does not execute their code. ZIP uploads are capped at 50 MB, source indexing is capped at 2,000 files, and extracted repository size is bounded by configuration. Scanner availability varies by language and installed tools; responses report scanners run or skipped.

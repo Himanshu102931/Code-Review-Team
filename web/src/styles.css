@@ -34,6 +34,16 @@ button { color: inherit; }
 .connection-menu { position: relative; font-size: 12px; }
 .connection-menu summary { cursor: pointer; list-style: none; border: 1px solid var(--border); padding: 9px 12px; font-family: "JetBrains Mono", monospace; }
 .connection-menu summary::-webkit-details-marker { display: none; }
+.history-button { position: relative; border: 1px solid var(--border); padding: 9px 12px; background: transparent; color: var(--ink-brand); font: 11px "JetBrains Mono", monospace; cursor: pointer; white-space: nowrap; }
+.history-button:disabled { opacity: .6; cursor: wait; }
+.history-popover { position: absolute; z-index: 4; right: 48px; top: 60px; width: min(360px, calc(100vw - 32px)); max-height: 420px; overflow-y: auto; border: 1px solid var(--border); background: var(--bg-surface); box-shadow: 0 12px 32px #1d1b1818; }
+.history-title { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--bg-surface); font: 11px "JetBrains Mono", monospace; text-transform: uppercase; }
+.history-title button { border: 0; background: transparent; font-size: 20px; cursor: pointer; }
+.history-item { display: grid; gap: 5px; width: 100%; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--border); background: transparent; text-align: left; cursor: pointer; }
+.history-item:hover { background: var(--bg-subtle); }
+.history-item span { overflow: hidden; color: var(--ink-primary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.history-item small, .history-empty { color: var(--ink-muted); font: 10px "JetBrains Mono", monospace; }
+.history-empty { margin: 0; padding: 16px 14px; }
 .connection-panel { position: absolute; z-index: 3; right: 0; top: calc(100% + 8px); width: min(460px, calc(100vw - 36px)); padding: 18px; background: var(--bg-surface); border: 1px solid var(--border); box-shadow: 0 12px 32px #1d1b1818; display: grid; gap: 13px; }
 .connection-panel label { display: grid; gap: 6px; color: var(--ink-muted); font-size: 11px; }
 .connection-panel input, .connection-panel select { width: 100%; border: 1px solid var(--border); background: var(--bg-canvas); min-height: 38px; padding: 0 10px; color: var(--ink-primary); }
@@ -129,6 +139,7 @@ button { color: inherit; }
   .shell { padding: 0 24px; }
   .topbar { flex-wrap: wrap; gap: 10px; padding: 12px 0; }
   .brand { margin-right: auto; }
+  .history-popover { top: 58px; right: 24px; }
   .mode-nav { order: 3; overflow-x: auto; width: 100%; margin: 2px 0 0; }
   .mode { white-space: nowrap; }
   .repo-strip { flex-wrap: wrap; }

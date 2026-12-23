@@ -47,6 +47,14 @@ type ReviewResult = {
 };
 type Mode = "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
 type ChatEntry = { role: "user" | "assistant"; content: string };
+type Session = {
+  id: string;
+  repo_id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  message_count: number;
+};
 
 const modes: { id: Mode; label: string }[] = [
   { id: "qa", label: "Auto" },
@@ -87,6 +95,10 @@ export default function App() {
   const [step, setStep] = useState("");
   const [error, setError] = useState("");
   const [sessionId, setSessionId] = useState("");
+  const [sessionTitle, setSessionTitle] = useState("");
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const headers = () => {
@@ -100,6 +112,61 @@ export default function App() {
     return value;
   };
 
+  async function refreshSessions(requestHeaders: Record<string, string>) {
+    const response = await fetch(`${apiBase.replace(/\/$/, "")}/v1/sessions`, {
+      headers: requestHeaders,
+    });
+    const payload: unknown = await response.json();
+    if (!response.ok) throw new Error(getErrorMessage(payload));
+    setSessions((payload as { sessions: Session[] }).sessions);
+  }
+
+  async function toggleHistory() {
+    if (historyOpen) {
+      setHistoryOpen(false);
+      return;
+    }
+    setError("");
+    setHistoryBusy(true);
+    try {
+      await refreshSessions(headers());
+      setHistoryOpen(true);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not load session history.");
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function openSession(session: Session) {
+    setError("");
+    setBusy(true);
+    setStep("Loading saved conversation");
+    try {
+      const response = await fetch(
+        `${apiBase.replace(/\/$/, "")}/v1/sessions/${encodeURIComponent(session.id)}/messages`,
+        { headers: headers() },
+      );
+      const payload: unknown = await response.json();
+      if (!response.ok) throw new Error(getErrorMessage(payload));
+      const loaded = payload as { messages: ChatEntry[] };
+      setMessages(loaded.messages);
+      setSessionId(session.id);
+      setSessionTitle(session.title || "Saved conversation");
+      setRepo(null);
+      setFindings([]);
+      setAnswer("");
+      setTelemetry(null);
+      setHistoryOpen(false);
+      setStep("");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not load this conversation.");
+      setStep("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function ingest(event: FormEvent) {
     event.preventDefault();
     setError("");
@@ -110,6 +177,7 @@ export default function App() {
     setFindings([]);
     setAnswer("");
     setSessionId("");
+    setSessionTitle("");
     try {
       const requestHeaders = headers();
       const body = new FormData();
@@ -138,7 +206,7 @@ export default function App() {
   async function ask(event: FormEvent) {
     event.preventDefault();
     const question = query.trim();
-    if (!question || !repo || busy) return;
+    if (!question || (!repo && !sessionId) || busy) return;
     setError("");
     setQuery("");
     setMessages((current) => [...current, { role: "user", content: question }]);
@@ -151,7 +219,7 @@ export default function App() {
         method: "POST",
         headers: requestHeaders,
         body: JSON.stringify({
-          repo_id: repo.repo_id,
+          ...(repo ? { repo_id: repo.repo_id } : {}),
           ...(sessionId ? { session_id: sessionId } : {}),
           query: question,
           mode,
@@ -193,7 +261,9 @@ export default function App() {
               setFindings(result.findings);
               setTelemetry(result.telemetry);
               if (result.session_id) setSessionId(result.session_id);
+              if (!sessionTitle) setSessionTitle(question.slice(0, 80));
               setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
+              void refreshSessions(requestHeaders).catch(() => undefined);
             }
             if (eventType === "error") throw new Error(String(payload.detail ?? "Review failed."));
           }
@@ -245,6 +315,13 @@ export default function App() {
             <p>Keys stay in this page session and are sent only to the API address above.</p>
           </div>
         </details>
+        <button className="history-button" type="button" onClick={toggleHistory} disabled={historyBusy}>
+          {historyBusy ? "Loading…" : historyOpen ? "Close history" : "Sessions"}
+        </button>
+        {historyOpen && <div className="history-popover" role="dialog" aria-label="Saved sessions">
+          <div className="history-title"><strong>Saved sessions</strong><button type="button" onClick={() => setHistoryOpen(false)} aria-label="Close session history">×</button></div>
+          {sessions.length ? sessions.map((session) => <button className="history-item" key={session.id} type="button" onClick={() => void openSession(session)}><span>{session.title || "Untitled conversation"}</span><small>{session.message_count} messages · {new Date(session.updated_at * 1000).toLocaleDateString()}</small></button>) : <p className="history-empty">No saved conversations yet.</p>}
+        </div>}
       </header>
 
       <section className={repo ? "hero compact" : "hero"} id="top">
@@ -269,7 +346,8 @@ export default function App() {
 
       {error && <div className="error-banner" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
 
-      {repo && <>
+      {(repo || sessionId) && <>
+        {repo && <>
         <section className="repo-strip" aria-label="Repository summary">
           <div><span className="strip-label">REPOSITORY</span><strong>{repoUrl.split("/").filter(Boolean).slice(-2).join("/") || file?.name || repo.repo_id}</strong><code>{repo.commit_sha.slice(0, 12)}</code></div>
           <div><span className="strip-label">FILES</span><strong>{repo.file_count}</strong></div>
@@ -278,10 +356,11 @@ export default function App() {
         </section>
 
         <div className="pipeline"><span className={step.includes("Ingest") ? "pipeline-active" : ""}>01 · INGEST</span><b /> <span className={step.toLowerCase().includes("evidence") ? "pipeline-active" : ""}>02 · INDEX & SCAN</span><b /> <span className={busy ? "pipeline-active" : ""}>03 · AGENT REVIEW</span>{step && <small>{step}</small>}</div>
+        </>}
 
         <section className="workbench">
           <aside className="findings-panel">
-            <div className="panel-heading"><div><span className="eyebrow">SOURCE EVIDENCE</span><h2>Findings</h2></div><span className="count">{visibleFindings.length}</span></div>
+            <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div><span className="count">{visibleFindings.length}</span></div>
             <div className="findings-list">
               {visibleFindings.length ? visibleFindings.map((finding, index) => (
                 <article className="finding" key={`${finding.file}:${finding.line_start}:${index}`}>
@@ -293,11 +372,11 @@ export default function App() {
                 </article>
               )) : <div className="empty-state"><span className="empty-rule" /><p>No findings were returned for this repository scan.</p></div>}
             </div>
-            {(repo.scanners_ran.length > 0 || repo.scanners_skipped.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p>{repo.scanners_skipped.length > 0 && <p>Skipped: {repo.scanners_skipped.join("; ")}</p>}</details>}
+            {repo && (repo.scanners_ran.length > 0 || repo.scanners_skipped.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p>{repo.scanners_skipped.length > 0 && <p>Skipped: {repo.scanners_skipped.join("; ")}</p>}</details>}
           </aside>
 
           <section className="chat-panel" aria-label="Repository questions">
-            <div className="chat-header"><div><span className="eyebrow">REPOSITORY SESSION</span><h2>Ask the code</h2></div><span className="session-state">{sessionId ? "Session saved" : "Ready"}</span></div>
+            <div className="chat-header"><div><span className="eyebrow">{sessionTitle || "REPOSITORY SESSION"}</span><h2>Ask the code</h2></div><span className="session-state">{sessionId ? "Session saved" : "Ready"}</span></div>
             <div className="chat-body" aria-live="polite">
               {messages.length === 0 && !answer ? <div className="chat-welcome"><div className="prompt-mark">/</div><h3>Start with a question.</h3><p>Ask what the project does, where a feature lives, or request a focused review.</p><div className="suggestions">{["What does this project implement?", "Review security issues", "Explain the main performance risks"].map((suggestion) => <button key={suggestion} type="button" onClick={() => setQuery(suggestion)}>{suggestion}<span>↗</span></button>)}</div></div> : <>{messages.map((message, index) => <div className={`message ${message.role}`} key={`${message.role}-${index}`}><span>{message.role === "user" ? "YOU" : "REVIEW TEAM"}</span><p>{message.content}</p></div>)}{answer && !messages.some((message) => message.role === "assistant" && message.content === answer) && <div className="message assistant"><span>REVIEW TEAM</span><p>{answer}</p></div>}{busy && !answer && <div className="thinking"><i />{step || "Reviewing repository evidence"}</div>}</>}
             </div>
