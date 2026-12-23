@@ -47,6 +47,8 @@ type ReviewResult = {
 };
 type Mode = "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
 type ChatEntry = { role: "user" | "assistant"; content: string };
+type FindingFilter = "all" | "bugs" | "security" | "complexity" | "quality";
+type SeverityFilter = "all" | Severity;
 type Session = {
   id: string;
   repo_id: string;
@@ -64,6 +66,29 @@ const modes: { id: Mode; label: string }[] = [
   { id: "complexity", label: "Big-O" },
   { id: "full_review", label: "Full report" },
 ];
+const findingFilters: { id: FindingFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "bugs", label: "Bugs" },
+  { id: "security", label: "Security" },
+  { id: "complexity", label: "Complexity" },
+  { id: "quality", label: "Quality" },
+];
+const severityFilters: { id: SeverityFilter; label: string }[] = [
+  { id: "all", label: "Any severity" },
+  { id: "critical", label: "Critical" },
+  { id: "high", label: "High" },
+  { id: "medium", label: "Medium" },
+  { id: "low", label: "Low" },
+  { id: "info", label: "Info" },
+];
+
+function matchesFindingFilter(finding: Finding, filter: FindingFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "bugs") return finding.category === "bug";
+  if (filter === "security") return finding.category === "security" || finding.category === "secret";
+  if (filter === "complexity") return finding.category === "complexity";
+  return finding.category === "lint" || finding.category === "maintainability";
+}
 
 function getErrorMessage(payload: unknown): string {
   if (typeof payload === "object" && payload !== null && "detail" in payload) {
@@ -77,19 +102,34 @@ function severityRank(severity: Severity): number {
   return { critical: 0, high: 1, medium: 2, low: 3, info: 4 }[severity];
 }
 
+function repositoryLabel(url: string, upload: File | null): string {
+  if (upload) return upload.name;
+  try {
+    const segments = new URL(url).pathname.split("/").filter(Boolean);
+    if (segments.length >= 2) return segments.slice(-2).join("/").replace(/\.git$/i, "");
+  } catch {
+    // Ingestion owns URL validation and will show its API error to the user.
+  }
+  return url || "Repository";
+}
+
 export default function App() {
   const [apiBase, setApiBase] = useState("http://127.0.0.1:8000");
   const [apiKey, setApiKey] = useState("");
   const [provider, setProvider] = useState("");
   const [providerKey, setProviderKey] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
+  const [repoLabel, setRepoLabel] = useState("");
   const [repo, setRepo] = useState<Ingest | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<Mode>("qa");
+  const [dark, setDark] = useState(false);
   const [messages, setMessages] = useState<ChatEntry[]>([]);
   const [answer, setAnswer] = useState("");
   const [findings, setFindings] = useState<Finding[]>([]);
+  const [findingFilter, setFindingFilter] = useState<FindingFilter>("all");
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState("");
@@ -155,6 +195,8 @@ export default function App() {
       setSessionTitle(session.title || "Saved conversation");
       setRepo(null);
       setFindings([]);
+      setFindingFilter("all");
+      setSeverityFilter("all");
       setAnswer("");
       setTelemetry(null);
       setHistoryOpen(false);
@@ -173,8 +215,11 @@ export default function App() {
     setBusy(true);
     setStep("Ingesting repository");
     setRepo(null);
+    setRepoLabel(repositoryLabel(repoUrl.trim(), file));
     setMessages([]);
     setFindings([]);
+    setFindingFilter("all");
+    setSeverityFilter("all");
     setAnswer("");
     setSessionId("");
     setSessionTitle("");
@@ -279,12 +324,13 @@ export default function App() {
     }
   }
 
-  const visibleFindings = [...findings].sort(
-    (left, right) => severityRank(left.severity) - severityRank(right.severity),
-  );
+  const visibleFindings = findings
+    .filter((finding) => matchesFindingFilter(finding, findingFilter))
+    .filter((finding) => severityFilter === "all" || finding.severity === severityFilter)
+    .sort((left, right) => severityRank(left.severity) - severityRank(right.severity));
 
   return (
-    <main className="shell">
+    <main className="shell" data-theme={dark ? "dark" : "light"}>
       <header className="topbar">
         <a className="brand" href="#top" aria-label="Code Review Team home">
           <span className="brand-mark">CRT</span>
@@ -315,6 +361,7 @@ export default function App() {
             <p>Keys stay in this page session and are sent only to the API address above.</p>
           </div>
         </details>
+        <button className="theme-button" type="button" onClick={() => setDark((current) => !current)} aria-pressed={dark}>{dark ? "Light" : "Dark"}</button>
         <button className="history-button" type="button" onClick={toggleHistory} disabled={historyBusy}>
           {historyBusy ? "Loading…" : historyOpen ? "Close history" : "Sessions"}
         </button>
@@ -349,7 +396,7 @@ export default function App() {
       {(repo || sessionId) && <>
         {repo && <>
         <section className="repo-strip" aria-label="Repository summary">
-          <div><span className="strip-label">REPOSITORY</span><strong>{repoUrl.split("/").filter(Boolean).slice(-2).join("/") || file?.name || repo.repo_id}</strong><code>{repo.commit_sha.slice(0, 12)}</code></div>
+          <div><span className="strip-label">REPOSITORY</span><strong>{repoLabel || repo.repo_id}</strong><code>{repo.commit_sha.slice(0, 12)}</code></div>
           <div><span className="strip-label">FILES</span><strong>{repo.file_count}</strong></div>
           <div><span className="strip-label">LANGUAGES</span><strong>{repo.languages.join(" · ") || "Not detected"}</strong></div>
           <div><span className="strip-label">SCAN</span><strong>{repo.cache_hit ? "Cached" : "Complete"}</strong></div>
@@ -361,6 +408,17 @@ export default function App() {
         <section className="workbench">
           <aside className="findings-panel">
             <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div><span className="count">{visibleFindings.length}</span></div>
+            <nav className="finding-filters" aria-label="Filter findings">
+              {findingFilters.map((filter) => {
+                const count = findings.filter((finding) => matchesFindingFilter(finding, filter.id)).length;
+                return <button key={filter.id} type="button" className={findingFilter === filter.id ? "finding-filter active" : "finding-filter"} aria-pressed={findingFilter === filter.id} onClick={() => setFindingFilter(filter.id)}>{filter.label}<span>{count}</span></button>;
+              })}
+            </nav>
+            <label className="severity-select">Severity
+              <select aria-label="Filter by severity" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value as SeverityFilter)}>
+                {severityFilters.map((filter) => <option key={filter.id} value={filter.id}>{filter.label}</option>)}
+              </select>
+            </label>
             <div className="findings-list">
               {visibleFindings.length ? visibleFindings.map((finding, index) => (
                 <article className="finding" key={`${finding.file}:${finding.line_start}:${index}`}>
@@ -370,7 +428,7 @@ export default function App() {
                   <pre id={`finding-${index}`}><code>{finding.evidence_snippet}</code></pre>
                   {finding.category === "complexity" && <div className="complexity"><div><b>Time</b><code>{finding.big_o_time ?? "Estimate unavailable"}</code></div><div><b>Space</b><code>{finding.big_o_space ?? "Estimate unavailable"}</code></div>{finding.what && <p><b>What</b> {finding.what}</p>}{finding.where && <p><b>Where</b> {finding.where}</p>}{finding.how && <p><b>How</b> {finding.how}</p>}{finding.assumptions && <p><b>Assumptions</b> {finding.assumptions}</p>}</div>}
                 </article>
-              )) : <div className="empty-state"><span className="empty-rule" /><p>No findings were returned for this repository scan.</p></div>}
+              )) : <div className="empty-state"><span className="empty-rule" /><p>{findings.length ? "No findings in this category." : "No findings were returned for this repository scan."}</p></div>}
             </div>
             {repo && (repo.scanners_ran.length > 0 || repo.scanners_skipped.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p>{repo.scanners_skipped.length > 0 && <p>Skipped: {repo.scanners_skipped.join("; ")}</p>}</details>}
           </aside>
