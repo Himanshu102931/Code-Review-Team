@@ -3,8 +3,8 @@ import json
 import logging
 import subprocess
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
-from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -13,11 +13,12 @@ from pydantic_ai.exceptions import ModelHTTPError
 from sse_starlette import EventSourceResponse
 from starlette.background import BackgroundTask
 
+from app import store
 from app.agents.models import resolve_model_plan
-from app.agents.team import REVIEW_GRAPH, ReviewInput
+from app.agents.team import REVIEW_GRAPH, HistoryEntry, ReviewInput
 from app.auth import AuthContext, authenticate
 from app.config import get_settings
-from app.repo.indexer import LANGUAGES
+from app.repo.indexer import detect_language
 from app.repo.loader import (
     IngestedRepo,
     get_repo,
@@ -26,28 +27,58 @@ from app.repo.loader import (
     release_repo,
     retain_repo,
 )
-from app.repo.static_checks import run_static_checks
+from app.repo.static_checks import run_static_checks, scanner_availability
 from app.schemas import AskRequest, RepoIngestResponse, Telemetry
+from app.sessions import router as sessions_router
 
 logger = logging.getLogger("code_review_team")
-settings = get_settings()
 app = FastAPI(
     title="Code Review Team API",
-    version="1.0.0",
-    description="Read-only, evidence-grounded code review API.",
+    version="2.0.0",
+    description=(
+        "Read-only, evidence-grounded code review API with persistent repository "
+        "ownership and conversation sessions. Sessions and repositories are isolated "
+        "per API key; key management is CLI-only (scripts/create_api_key.py)."
+    ),
 )
+settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "X-API-Key", "X-Provider-Key", "X-Provider"],
 )
+app.include_router(sessions_router)
 
 
 @app.get("/v1/health")
 async def health() -> dict[str, str]:
+    """Liveness probe: the process is up and serving."""
     return {"status": "ok"}
+
+
+@app.get("/v1/ready")
+async def ready() -> dict[str, object]:
+    """Readiness probe: database writable, repo cache present, tool availability."""
+    checks: dict[str, object] = {}
+    try:
+        with store.connection() as conn:
+            conn.execute("SELECT 1").fetchone()
+        checks["database"] = "ok"
+    except Exception as error:  # noqa: BLE001 - readiness must never crash
+        checks["database"] = f"unavailable ({type(error).__name__})"
+    cache_root = get_settings().repo_cache_dir
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        checks["repo_cache"] = "ok"
+    except OSError as error:
+        checks["repo_cache"] = f"unavailable ({type(error).__name__})"
+    checks["scanners"] = scanner_availability()
+    healthy = checks["database"] == "ok" and checks["repo_cache"] == "ok"
+    if not healthy:
+        raise HTTPException(status_code=503, detail=checks)
+    return {"status": "ready", **checks}
 
 
 @app.post("/v1/repos/ingest", response_model=RepoIngestResponse)
@@ -56,7 +87,6 @@ async def ingest_repository(
     file: Annotated[UploadFile | None, File()] = None,
     url: Annotated[str | None, Form()] = None,
 ) -> RepoIngestResponse:
-    del auth
     started = time.perf_counter()
     if (file is None) == (url is None):
         raise HTTPException(status_code=422, detail="Provide exactly one of file or url")
@@ -81,13 +111,13 @@ async def ingest_repository(
             status_code=503,
             detail="Required system tool is unavailable",
         ) from error
+    # Content deduplication may share a repo id across users; ownership is per key.
+    store.record_repo_owner(repo.repo_id, auth.key_id)
     report = await asyncio.to_thread(run_static_checks, repo)
     languages = sorted(
-        {
-            LANGUAGES[path.suffix.lower()]
-            for relative in repo.files
-            if (path := Path(relative)).suffix.lower() in LANGUAGES
-        }
+        language
+        for language in (detect_language(relative) for relative in repo.files)
+        if language is not None
     )
     telemetry = Telemetry(
         latency_ms=int((time.perf_counter() - started) * 1000),
@@ -141,6 +171,120 @@ def _error_telemetry(started: float, repo: IngestedRepo, llm_calls: int = 0) -> 
     ).model_dump(mode="json")
 
 
+async def _stream_review(
+    repo: IngestedRepo,
+    body: AskRequest,
+    auth: AuthContext,
+    started: float,
+    is_disconnected: Callable[[], Awaitable[bool]],
+    history: list[HistoryEntry],
+    timeout_seconds: float,
+) -> AsyncIterator[dict[str, str]]:
+    """Yield SSE event dicts for one review; always releases the retained repo."""
+    events: asyncio.Queue[tuple[str, dict[str, object]]] = asyncio.Queue()
+    llm_calls_started = 0
+
+    async def emit(event_type: str, data: dict[str, object]) -> None:
+        nonlocal llm_calls_started
+        if event_type == "metric" and data.get("llm_call"):
+            llm_calls_started += 1
+        await events.put((event_type, data))
+
+    task = asyncio.create_task(
+        REVIEW_GRAPH.run(
+            inputs=ReviewInput(
+                repo=repo,
+                request=body,
+                auth=auth,
+                started_at=started,
+                cache_hit=repo.cache_hit,
+                emit=emit,
+                history=history,
+            )
+        )
+    )
+    first_token_ms: int | None = None
+    try:
+        yield _event("step", {"name": "accepted"})
+        async with asyncio.timeout(timeout_seconds):
+            while not task.done() or not events.empty():
+                if await is_disconnected():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                    return
+                try:
+                    event_type, data = await asyncio.wait_for(events.get(), timeout=0.5)
+                    if event_type == "metric":
+                        continue
+                    yield _event(event_type, data)
+                except TimeoutError:
+                    continue
+            result = await task
+        answer = result.answer
+        for offset in range(0, len(answer), 64):
+            if await is_disconnected():
+                return
+            if first_token_ms is None:
+                first_token_ms = int((time.perf_counter() - started) * 1000)
+            yield _event("token", {"text": answer[offset : offset + 64]})
+        telemetry = result.telemetry.model_copy(
+            update={
+                "ttft_ms": first_token_ms,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+            }
+        )
+        result = result.model_copy(update={"telemetry": telemetry})
+        yield _event("result", result.model_dump(mode="json"))
+    except TimeoutError:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        yield _event(
+            "error",
+            {
+                "detail": f"Review exceeded the {int(timeout_seconds)} second request timeout",
+                "telemetry": _error_telemetry(started, repo, llm_calls_started),
+            },
+        )
+    except ModelHTTPError as error:
+        headers = _rate_limit_headers(error)
+        logger.warning(
+            "Model request failed: status=%s rate_limit_headers=%s",
+            error.status_code,
+            headers,
+        )
+        yield _event(
+            "error",
+            {
+                "detail": "LLM provider request failed",
+                "status_code": error.status_code,
+                "rate_limit_headers": headers,
+                "telemetry": _error_telemetry(started, repo, llm_calls_started),
+            },
+        )
+    except asyncio.CancelledError:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        raise
+    except Exception as error:  # noqa: BLE001 - generic failures become a clean error event
+        logger.error("Review stream failed: %s", type(error).__name__)
+        yield _event(
+            "error",
+            {
+                "detail": "Internal review failure",
+                "telemetry": _error_telemetry(started, repo, llm_calls_started),
+            },
+        )
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        release_repo(repo.repo_id)
+
+
 @app.post("/v1/agent/ask")
 async def ask_agent(
     body: AskRequest,
@@ -148,10 +292,28 @@ async def ask_agent(
     auth: Annotated[AuthContext, Depends(authenticate)],
 ) -> EventSourceResponse:
     started = time.perf_counter()
+    if body.session_id:
+        try:
+            session = store.get_session(body.session_id, auth.key_id)
+        except FileNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Session not found") from error
+        if body.repo_id and body.repo_id != session["repo_id"]:
+            raise HTTPException(
+                status_code=422,
+                detail="repo_id does not match the session's repository",
+            )
+        repo_id = str(session["repo_id"])
+    else:
+        repo_id = body.repo_id or ""
     try:
-        repo = get_repo(body.repo_id)
+        store.require_repo_owner(repo_id, auth.key_id)
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    try:
+        repo = get_repo(repo_id)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    history = store.get_history(body.session_id, auth.key_id) if body.session_id else []
     retain_repo(repo.repo_id)
     try:
         plan = resolve_model_plan(auth, "router")
@@ -166,102 +328,16 @@ async def ask_agent(
             },
         ) from error
 
-    events: asyncio.Queue[tuple[str, dict[str, object]]] = asyncio.Queue()
-    llm_calls_started = 0
-
-    async def emit(event_type: str, data: dict[str, object]) -> None:
-        nonlocal llm_calls_started
-        if event_type == "metric" and data.get("llm_call"):
-            llm_calls_started += 1
-        await events.put((event_type, data))
-
-    async def stream():
-        task = asyncio.create_task(
-            REVIEW_GRAPH.run(
-                inputs=ReviewInput(
-                    repo=repo,
-                    request=body,
-                    auth=auth,
-                    started_at=started,
-                    cache_hit=repo.cache_hit,
-                    emit=emit,
-                )
-            )
-        )
-        first_token_ms: int | None = None
-        try:
-            yield _event("step", {"name": "accepted"})
-            async with asyncio.timeout(300):
-                while not task.done() or not events.empty():
-                    if await request.is_disconnected():
-                        task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await task
-                        return
-                    try:
-                        event_type, data = await asyncio.wait_for(events.get(), timeout=0.5)
-                        if event_type == "metric":
-                            continue
-                        yield _event(event_type, data)
-                    except TimeoutError:
-                        continue
-                result = await task
-            answer = result.answer
-            for offset in range(0, len(answer), 64):
-                if await request.is_disconnected():
-                    return
-                if first_token_ms is None:
-                    first_token_ms = int((time.perf_counter() - started) * 1000)
-                yield _event("token", {"text": answer[offset : offset + 64]})
-            telemetry = result.telemetry.model_copy(
-                update={
-                    "ttft_ms": first_token_ms,
-                    "latency_ms": int((time.perf_counter() - started) * 1000),
-                }
-            )
-            result = result.model_copy(update={"telemetry": telemetry})
-            yield _event("result", result.model_dump(mode="json"))
-        except TimeoutError:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-            yield _event(
-                "error",
-                {
-                    "detail": "Review exceeded the 300 second request timeout",
-                    "telemetry": _error_telemetry(started, repo, llm_calls_started),
-                },
-            )
-        except ModelHTTPError as error:
-            headers = _rate_limit_headers(error)
-            logger.warning(
-                "Model request failed: status=%s rate_limit_headers=%s",
-                error.status_code,
-                headers,
-            )
-            yield _event(
-                "error",
-                {
-                    "detail": "LLM provider request failed",
-                    "status_code": error.status_code,
-                    "rate_limit_headers": headers,
-                    "telemetry": _error_telemetry(started, repo, llm_calls_started),
-                },
-            )
-        except asyncio.CancelledError:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-            raise
-        finally:
-            if not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-            release_repo(repo.repo_id)
-
     return EventSourceResponse(
-        stream(),
+        _stream_review(
+            repo,
+            body,
+            auth,
+            started,
+            request.is_disconnected,
+            history,
+            get_settings().review_timeout_seconds,
+        ),
         ping=15,
         send_timeout=30,
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

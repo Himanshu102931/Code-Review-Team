@@ -1,6 +1,7 @@
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StrictModel(BaseModel):
@@ -38,6 +39,10 @@ class Finding(StrictModel):
     where: str | None = None
     how: str | None = None
     unified_diff: str | None = None
+    # Complexity findings: an explicit confidence level and the assumptions the
+    # estimate rests on. Estimates are never presented as proven bounds.
+    confidence: str | None = None
+    assumptions: str | None = None
 
 
 class Telemetry(StrictModel):
@@ -45,8 +50,9 @@ class Telemetry(StrictModel):
     ttft_ms: int | None = Field(default=None, ge=0)
     llm_calls: int = Field(ge=0)
     cache_hit: bool
-    tokens_in: int = Field(default=0, ge=0)
-    tokens_out: int = Field(default=0, ge=0)
+    # None means "not measured"; values are never fabricated.
+    tokens_in: int | None = Field(default=None, ge=0)
+    tokens_out: int | None = Field(default=None, ge=0)
     model_used: list[str] = Field(default_factory=list)
     filters_applied: list[str] = Field(default_factory=list)
     scanners_ran: list[str] = Field(default_factory=list)
@@ -67,9 +73,16 @@ class RepoIngestResponse(StrictModel):
 
 
 class AskRequest(StrictModel):
-    repo_id: str = Field(min_length=1, max_length=128)
+    repo_id: str | None = Field(default=None, min_length=1, max_length=128)
+    session_id: str | None = Field(default=None, min_length=1, max_length=64)
     query: str = Field(min_length=1, max_length=12000)
     mode: ReviewMode | None = None
+
+    @model_validator(mode="after")
+    def require_repo_or_session(self) -> "AskRequest":
+        if not self.repo_id and not self.session_id:
+            raise ValueError("repo_id or session_id is required")
+        return self
 
 
 class AskResponse(StrictModel):
@@ -77,3 +90,33 @@ class AskResponse(StrictModel):
     answer: str
     findings: list[Finding]
     telemetry: Telemetry
+    session_id: str | None = None
+
+
+class SessionCreateRequest(StrictModel):
+    repo_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="", max_length=200)
+
+
+class SessionSummary(StrictModel):
+    id: str
+    repo_id: str
+    title: str
+    created_at: int
+    updated_at: int
+    message_count: int
+
+
+class SessionListResponse(StrictModel):
+    sessions: list[SessionSummary]
+
+
+class ChatMessage(StrictModel):
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: int
+
+
+class SessionMessagesResponse(StrictModel):
+    session_id: str
+    messages: list[ChatMessage]

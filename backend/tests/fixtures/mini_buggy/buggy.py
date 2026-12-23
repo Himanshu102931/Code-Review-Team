@@ -1,6 +1,6 @@
 import sqlite3
 
-API_TOKEN = "ghp_0123456789abcdef0123456789abcdef0123"
+API_TOKEN = "test-only-placeholder-not-a-real-token"
 
 
 def duplicate_pairs(left_items, right_items):

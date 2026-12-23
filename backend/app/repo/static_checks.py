@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from pathlib import Path
@@ -17,7 +18,7 @@ from app.repo.loader import IngestedRepo
 from app.schemas import Finding, Severity
 
 SECRET_ASSIGNMENT = re.compile(
-    r"(?i)((?:api[_-]?key|token|password|secret)\s*[:=]\s*['\"]?)[A-Za-z0-9_./+=-]{8,}"
+    r"(?i)((?:api[_-]?key|token|password|secret)\s*[:=]\s*['\"]?)([A-Za-z0-9_./+=-]{8,})"
 )
 BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 ACCESS_TOKEN = re.compile(
@@ -69,6 +70,38 @@ class StaticReport:
     cache_hit: bool = False
 
 
+def scanner_availability() -> dict[str, str]:
+    """Explicit availability of every scanner, for readiness reporting and docs."""
+    settings = get_settings()
+    try:
+        from tree_sitter_language_pack import Pack  # noqa: F401
+
+        tree_sitter = "available"
+    except ImportError:
+        tree_sitter = "missing"
+    return {
+        "gitleaks": "available" if shutil.which("gitleaks") else "missing",
+        "ripgrep": "available" if shutil.which("rg") else "missing",
+        "ruff": "available" if shutil.which("ruff") or find_spec("ruff") else "missing",
+        "bandit": "available" if find_spec("bandit") else "missing",
+        "radon": "available" if find_spec("radon") else "missing",
+        "semgrep": "available" if shutil.which("semgrep") else "missing",
+        "tree-sitter": tree_sitter,
+        "oxlint": (
+            "disabled"
+            if not settings.oxlint_enabled
+            else "available"
+            if shutil.which("oxlint") or shutil.which("npx.cmd") or shutil.which("npx")
+            else "missing"
+        ),
+    }
+
+
+def _evidence_start_line(finding: Finding) -> int:
+    """First source line of a finding's evidence snippet (evidence includes context lines)."""
+    return max(1, finding.line_start - 1)
+
+
 def _source_evidence(repo: IngestedRepo, relative: str, start: int, end: int) -> str:
     path = (repo.root / relative).resolve()
     if not path.is_relative_to(repo.root.resolve()) or not path.is_file():
@@ -114,7 +147,7 @@ def _new_finding(
         file=relative,
         line_start=start,
         line_end=end,
-        evidence_snippet=redactor.redact_file(snippet, relative, start),
+        evidence_snippet=redactor.redact_file(snippet, relative, max(1, start - 1)),
         severity=severity,
         explanation=redactor.redact(explanation),
         category=category,
@@ -247,12 +280,12 @@ def _python_tools(
     if not python_files:
         return
 
-    ruff, issue = _run_json(
-        "ruff",
-        ["ruff", "check", "--output-format", "json", "."],
-        repo.root,
-        {0, 1},
-    )
+    ruff_executable = shutil.which("ruff")
+    if ruff_executable:
+        ruff_command = [ruff_executable, "check", "--output-format", "json", "."]
+    else:
+        ruff_command = [sys.executable, "-m", "ruff", "check", "--output-format", "json", "."]
+    ruff, issue = _run_json("ruff", ruff_command, repo.root, {0, 1})
     if issue:
         skipped.append(issue)
     else:
@@ -326,7 +359,8 @@ def _python_tools(
                     category="complexity",
                     explanation=(
                         f"radon reports cyclomatic complexity {block.get('complexity')} "
-                        f"(rank {block.get('rank')}) for {block.get('name', 'this block')}."
+                        f"(rank {block.get('rank')}) for {block.get('name', 'this block')}. "
+                        "Cyclomatic complexity counts branches; it is not a Big-O runtime bound."
                     ),
                 )
                 if finding:
@@ -361,6 +395,25 @@ def _python_tools(
                     findings.append(finding)
 
 
+def _oxlint_command() -> list[str] | None:
+    """Build a reproducible oxlint command: pinned version, never `@latest`."""
+    executable = shutil.which("oxlint")
+    if executable:
+        return [executable, "-f", "json", "."]
+    npx = shutil.which("npx.cmd") or shutil.which("npx")
+    if npx is None:
+        return None
+    command = [npx, "--yes", f"oxlint@{get_settings().oxlint_version}", "-f", "json", "."]
+    if os.name == "nt":
+        command = [
+            os.environ.get("COMSPEC", "cmd.exe"),
+            "/d",
+            "/c",
+            subprocess.list2cmdline(command),
+        ]
+    return command
+
+
 def _javascript_tool(
     repo: IngestedRepo,
     findings: list[Finding],
@@ -370,18 +423,13 @@ def _javascript_tool(
 ) -> None:
     if not any(path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) for path in repo.files):
         return
-    npx = shutil.which("npx.cmd") or shutil.which("npx")
-    if npx is None:
+    if not get_settings().oxlint_enabled:
+        skipped.append("oxlint: disabled by configuration")
+        return
+    command = _oxlint_command()
+    if command is None:
         skipped.append("oxlint: npx executable not installed")
         return
-    command = [npx, "--yes", "oxlint@latest", "-f", "json", "."]
-    if os.name == "nt":
-        command = [
-            os.environ.get("COMSPEC", "cmd.exe"),
-            "/d",
-            "/c",
-            subprocess.list2cmdline(command),
-        ]
     output, issue = _run_json(
         "oxlint",
         command,
@@ -460,17 +508,59 @@ def _semgrep_tool(
             findings.append(finding)
 
 
-def _read_cached_report(path: Path) -> tuple[StaticReport | None, str | None]:
+def _derive_secrets(repo: IngestedRepo, secret_lines: dict[str, set[int]]) -> set[str]:
+    """Reconstruct exact secret values from the flagged source lines of a cached report.
+
+    The cache never stores raw secret values; it stores only file/line pointers, and the
+    values are re-read from the (already access-controlled) repository cache so redaction
+    behaves identically on a cache hit as on a first scan.
+    """
+    secrets: set[str] = set()
+    for relative, numbers in secret_lines.items():
+        path = repo.root / relative
+        if not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for number in sorted(numbers):
+            if not 1 <= number <= len(lines):
+                continue
+            line = lines[number - 1]
+            secrets.update(match.group(2) for match in SECRET_ASSIGNMENT.finditer(line))
+            secrets.update(ACCESS_TOKEN.findall(line))
+            for match in BEARER_TOKEN.finditer(line):
+                secrets.add(match.group(0).split(None, 1)[1])
+    return {value for value in secrets if len(value.strip()) >= 4}
+
+
+def _read_cached_report(
+    repo: IngestedRepo, path: Path
+) -> tuple[StaticReport | None, str | None]:
     if not path.is_file():
         return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        secret_lines = {
+            relative: set(lines) for relative, lines in data.get("secret_lines", {}).items()
+        }
         redactor = SecretRedactor(
-            secret_lines={
-                relative: set(lines) for relative, lines in data.get("secret_lines", {}).items()
-            }
+            secrets=_derive_secrets(repo, secret_lines),
+            secret_lines=secret_lines,
         )
         findings = [Finding.model_validate(item) for item in data["findings"]]
+        # Re-apply redaction on read: a cached report can never bypass masking.
+        findings = [
+            finding.model_copy(
+                update={
+                    "evidence_snippet": redactor.redact_file(
+                        finding.evidence_snippet,
+                        finding.file,
+                        _evidence_start_line(finding),
+                    ),
+                    "explanation": redactor.redact(finding.explanation),
+                }
+            )
+            for finding in findings
+        ]
         return (
             StaticReport(
                 findings,
@@ -486,36 +576,63 @@ def _read_cached_report(path: Path) -> tuple[StaticReport | None, str | None]:
         return None, f"static-cache: invalid cached report ({type(error).__name__}); rescanning"
 
 
-def run_static_checks(repo: IngestedRepo) -> StaticReport:
-    cache_path = repo.root.parent / "static_report.json"
-    cached, cache_issue = _read_cached_report(cache_path)
-    if cached is not None:
-        return cached
+def _run_group(function, repo: IngestedRepo, redactor: SecretRedactor):
     findings: list[Finding] = []
     ran: list[str] = []
-    skipped = [cache_issue] if cache_issue else []
+    skipped: list[str] = []
+    try:
+        function(repo, findings, redactor, ran, skipped)
+    except Exception as error:  # a broken scanner degrades to "skipped", never crashes a review
+        skipped.append(f"{function.__name__}: failed ({type(error).__name__})")
+    return findings, ran, skipped
+
+
+def run_static_checks(repo: IngestedRepo) -> StaticReport:
+    cache_path = repo.root.parent / "static_report.json"
+    cached, cache_issue = _read_cached_report(repo, cache_path)
+    if cached is not None:
+        return cached
     redactor = SecretRedactor()
-    _gitleaks(repo, findings, redactor, ran, skipped)
-    _python_tools(repo, findings, redactor, ran, skipped)
-    _javascript_tool(repo, findings, redactor, ran, skipped)
-    _semgrep_tool(repo, findings, redactor, ran, skipped)
-    index = index_repo(repo)
-    findings.extend(
-        Finding(
-            **{
-                **finding.model_dump(),
-                "evidence_snippet": redactor.redact_file(
-                    finding.evidence_snippet, finding.file, finding.line_start - 1
-                ),
-            }
-        )
-        for finding in index.findings
-    )
+    # Gitleaks runs first so its secrets are known before any snippet is redacted.
+    secret_findings: list[Finding] = []
+    secret_ran: list[str] = []
+    secret_skipped: list[str] = []
+    _gitleaks(repo, secret_findings, redactor, secret_ran, secret_skipped)
+
+    # Remaining deterministic scanners and the Tree-sitter index run in parallel;
+    # results are recombined in a fixed order so reports stay deterministic.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        python_future = pool.submit(_run_group, _python_tools, repo, redactor)
+        js_future = pool.submit(_run_group, _javascript_tool, repo, redactor)
+        semgrep_future = pool.submit(_run_group, _semgrep_tool, repo, redactor)
+        index_future = pool.submit(index_repo, repo)
+        groups = [python_future.result(), js_future.result(), semgrep_future.result()]
+        index = index_future.result()
+
+    findings = secret_findings + [finding for group in groups for finding in group[0]]
+    ran = secret_ran + [name for group in groups for name in group[1]]
+    skipped = secret_skipped + [reason for group in groups for reason in group[2]]
+
+    findings.extend(index.findings)
     if any(reason.startswith("tree-sitter: native parser") for reason in index.skipped):
         skipped.extend(index.skipped)
     else:
         ran.append("tree-sitter")
         skipped.extend(index.skipped)
+
+    # Final redaction pass over every finding, regardless of which scanner produced it.
+    findings = [
+        finding.model_copy(
+            update={
+                "evidence_snippet": redactor.redact_file(
+                    finding.evidence_snippet, finding.file, _evidence_start_line(finding)
+                ),
+                "explanation": redactor.redact(finding.explanation),
+            }
+        )
+        for finding in findings
+    ]
+
     if len(findings) > get_settings().max_static_findings:
         findings = findings[: get_settings().max_static_findings]
         skipped.append(f"static findings capped at {get_settings().max_static_findings} records")

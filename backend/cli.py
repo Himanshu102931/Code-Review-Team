@@ -33,7 +33,11 @@ def _ingest(arguments: argparse.Namespace, client: httpx.Client, headers: dict[s
 
 
 def _ask(arguments: argparse.Namespace, client: httpx.Client, headers: dict[str, str]) -> int:
-    payload: dict[str, str] = {"repo_id": arguments.repo_id, "query": arguments.query}
+    payload: dict[str, str] = {"query": arguments.query}
+    if arguments.repo_id:
+        payload["repo_id"] = arguments.repo_id
+    if arguments.session_id:
+        payload["session_id"] = arguments.session_id
     if arguments.mode:
         payload["mode"] = arguments.mode
     endpoint = f"{arguments.base_url.rstrip('/')}/v1/agent/ask"
@@ -65,6 +69,31 @@ def _ask(arguments: argparse.Namespace, client: httpx.Client, headers: dict[str,
     return 0
 
 
+def _sessions(arguments: argparse.Namespace, client: httpx.Client, headers: dict[str, str]) -> int:
+    base = f"{arguments.base_url.rstrip('/')}/v1/sessions"
+    if arguments.session_command == "list":
+        response = client.get(base, headers=headers)
+        response.raise_for_status()
+        print(json.dumps(response.json(), indent=2))
+    elif arguments.session_command == "create":
+        response = client.post(
+            base,
+            headers=headers,
+            json={"repo_id": arguments.repo_id, "title": arguments.title},
+        )
+        response.raise_for_status()
+        print(json.dumps(response.json(), indent=2))
+    elif arguments.session_command == "messages":
+        response = client.get(f"{base}/{arguments.session_id}/messages", headers=headers)
+        response.raise_for_status()
+        print(json.dumps(response.json(), indent=2))
+    else:
+        response = client.delete(f"{base}/{arguments.session_id}", headers=headers)
+        response.raise_for_status()
+        print(f"Deleted session {arguments.session_id}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Headless Code Review Team API client")
     parser.add_argument(
@@ -79,24 +108,39 @@ def main() -> int:
     source.add_argument("--zip", dest="zip_file")
     source.add_argument("--url")
     ask = commands.add_parser("ask", help="ask the review agent about an ingested repository")
-    ask.add_argument("--repo-id", required=True)
+    ask.add_argument("--repo-id", help="repository id from the ingest step")
+    ask.add_argument("--session-id", help="continue an existing conversation session")
     ask.add_argument("--query", required=True)
     ask.add_argument(
         "--mode",
         choices=["summary", "bugs", "security", "complexity", "qa", "full_review"],
     )
+    sessions = commands.add_parser("sessions", help="manage conversation sessions")
+    session_commands = sessions.add_subparsers(dest="session_command", required=True)
+    session_commands.add_parser("list", help="list your sessions")
+    session_create = session_commands.add_parser("create", help="create a session for a repo")
+    session_create.add_argument("--repo-id", required=True)
+    session_create.add_argument("--title", default="")
+    session_messages = session_commands.add_parser("messages", help="read a session's messages")
+    session_messages.add_argument("session_id")
+    session_delete = session_commands.add_parser("delete", help="delete a session")
+    session_delete.add_argument("session_id")
     arguments = parser.parse_args()
 
     if not arguments.api_key:
         parser.error("Set CODE_REVIEW_API_KEY or pass --api-key")
     if bool(arguments.provider) != bool(arguments.provider_key):
         parser.error("--provider and --provider-key must be supplied together")
+    if arguments.command == "ask" and not (arguments.repo_id or arguments.session_id):
+        parser.error("ask requires --repo-id or --session-id")
 
     headers = _headers(arguments.api_key, arguments.provider, arguments.provider_key)
     try:
         with httpx.Client(timeout=httpx.Timeout(310, connect=10)) as client:
             if arguments.command == "ingest":
                 return _ingest(arguments, client, headers)
+            if arguments.command == "sessions":
+                return _sessions(arguments, client, headers)
             return _ask(arguments, client, headers)
     except httpx.HTTPStatusError as error:
         print(

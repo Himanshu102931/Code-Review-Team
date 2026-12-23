@@ -1,6 +1,7 @@
 import re
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 from app.config import get_settings
 from app.repo.loader import IngestedRepo
@@ -11,6 +12,8 @@ LANGUAGES = {
     ".cc": "cpp",
     ".cpp": "cpp",
     ".cs": "c_sharp",
+    ".cjs": "javascript",
+    ".cts": "typescript",
     ".go": "go",
     ".h": "c",
     ".hpp": "cpp",
@@ -19,6 +22,8 @@ LANGUAGES = {
     ".jsx": "javascript",
     ".json": "json",
     ".kt": "kotlin",
+    ".mjs": "javascript",
+    ".mts": "typescript",
     ".md": "markdown",
     ".mdx": "markdown",
     ".php": "php",
@@ -39,43 +44,114 @@ LANGUAGES = {
     ".yaml": "yaml",
     ".yml": "yaml",
 }
+
+# The eight required languages. JavaScript and TypeScript are detected separately
+# (tsx is its own grammar) but share the same analysis infrastructure.
+REQUIRED_LANGUAGES = {
+    "python",
+    "javascript",
+    "typescript",
+    "tsx",
+    "java",
+    "c",
+    "cpp",
+    "go",
+    "rust",
+}
+
+# Loop node types across the required grammars (verified against upstream node-types.json):
+#   python: for_statement/while_statement | js/ts: for_statement/for_in_statement/while_statement
+#   java: for_statement/enhanced_for_statement/while_statement/do_statement
+#   c/cpp: for_statement/while_statement/do_statement | go: for_statement
+#   rust: for_expression/while_expression/loop_expression
 LOOP_TYPES = {
     "do_statement",
+    "enhanced_for_statement",
+    "for_expression",
     "for_in_statement",
     "for_statement",
     "for_stmt",
+    "loop_expression",
+    "while_expression",
     "while_statement",
     "while_stmt",
 }
-CALL_TYPES = {"call", "call_expression", "call_expression_with_type_arguments"}
+CALL_TYPES = {
+    "call",
+    "call_expression",
+    "call_expression_with_type_arguments",
+    "method_invocation",
+}
 FUNCTION_TYPES = {
     "function_definition",
     "function_declaration",
     "function_item",
+    "generator_function_declaration",
     "method_definition",
     "method_declaration",
 }
 SYMBOL_TYPES = FUNCTION_TYPES | {
     "class_declaration",
     "class_definition",
+    "class_specifier",
     "enum_declaration",
     "interface_declaration",
     "struct_item",
+    "struct_specifier",
     "trait_item",
 }
+# Database / network style calls worth flagging when they repeat per loop iteration.
 SLOW_CALLS = {
+    "delete",
+    "download",
+    "exec_command",
     "execute",
     "executemany",
     "fetch",
+    "fetchall",
+    "fetchmany",
+    "fetchone",
     "get",
+    "http_get",
+    "http_post",
     "post",
     "put",
     "query",
     "request",
     "send",
 }
-GROWING_CALLS = {"add", "append", "extend", "push", "put"}
-SORT_CALLS = {"sort", "sorted"}
+# Calls that append to a growing collection (memory scales with iterations).
+GROWING_CALLS = {
+    "add",
+    "add_all",
+    "append",
+    "collect",
+    "concat",
+    "emplace_back",
+    "extend",
+    "extend_from_slice",
+    "insert",
+    "push",
+    "push_back",
+    "put",
+    "put_if_absent",
+    "setdefault",
+    "unshift",
+}
+# Sorting calls per ecosystem: .sort()/sorted(), Arrays.sort, std::sort, qsort,
+# sort.Slice/sort.Strings, slices.Sort, toSorted(), sort_unstable().
+SORT_CALLS = {
+    "qsort",
+    "slice",
+    "sorted",
+    "sort",
+    "sort_by",
+    "sort_by_key",
+    "sort_unstable",
+    "sort_unstable_by",
+    "strings",
+    "tosorted",
+}
 SEARCH_STOPWORDS = {
     "about",
     "and",
@@ -121,6 +197,11 @@ class RepoIndex:
     symbols: dict[str, list[dict[str, object]]]
 
 
+def detect_language(path: str | Path) -> str | None:
+    """Detect the language of a file from its suffix; None for unsupported files."""
+    return LANGUAGES.get(Path(path).suffix.lower())
+
+
 def _text(node, source: bytes) -> str:
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
@@ -158,6 +239,8 @@ def _finding(
     big_o_space: str | None = None,
     what: str | None = None,
     how: str | None = None,
+    confidence: str | None = None,
+    assumptions: str | None = None,
 ) -> Finding:
     lines = source.decode("utf-8", errors="replace").splitlines()
     line_start = node.start_point.row + 1
@@ -176,40 +259,104 @@ def _finding(
         what=what,
         where=f"{relative}:{line_start}",
         how=how,
+        confidence=confidence,
+        assumptions=assumptions,
     )
 
 
-def _enclosing_loop_depth(node) -> int:
-    depth = 0
+def _enclosing_loops(node) -> list:
+    """Loops enclosing this node, nearest first."""
+    loops = []
     parent = node.parent
     while parent is not None:
         if parent.type in LOOP_TYPES:
-            depth += 1
+            loops.append(parent)
         parent = parent.parent
-    return depth
+    return loops
+
+
+def _normalize(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _loop_bound(node, source: bytes) -> str:
+    """Best-effort expression the loop iterates over (iterable, or loop condition bound).
+
+    Falls back to the first header line when the grammar exposes no usable field.
+    """
+    for field_name in ("right", "iterable", "value", "sequence"):
+        child = node.child_by_field_name(field_name)
+        if child is not None:
+            text = _normalize(_text(child, source))
+            if text:
+                return text
+    condition = node.child_by_field_name("condition")
+    if condition is not None:
+        text = _normalize(_text(condition, source))
+        match = re.search(r"(?:<=|>=|==|!=|<|>)\s*(.+)$", text)
+        if match:
+            return _normalize(match.group(1))
+        return text
+    return _normalize(_text(node, source).split("\n", 1)[0])
 
 
 def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
     nodes = list(_walk(root))
     findings: list[Finding] = []
     for node in nodes:
-        if node.type in LOOP_TYPES and _enclosing_loop_depth(node):
-            findings.append(
-                _finding(
-                    relative,
-                    source,
-                    node,
-                    "This loop is nested inside another loop; runtime can grow with the product "
-                    "of both iteration counts.",
-                    big_o_time="O(n*m)",
-                    big_o_space="O(1) auxiliary",
-                    what="Nested iteration over two input dimensions.",
-                    how="Reduce repeated work, pre-index lookups, or combine the traversals.",
-                )
-            )
+        if node.type in LOOP_TYPES:
+            enclosing = _enclosing_loops(node)
+            if enclosing:
+                outer = enclosing[0]
+                inner_bound = _loop_bound(node, source)
+                outer_bound = _loop_bound(outer, source)
+                same_input = bool(inner_bound) and inner_bound == outer_bound
+                if same_input:
+                    findings.append(
+                        _finding(
+                            relative,
+                            source,
+                            node,
+                            "Nested iteration over the same input: this loop is nested inside "
+                            f"another loop iterating the same bound (`{inner_bound}`); runtime "
+                            "grows quadratically with that input.",
+                            big_o_time="Estimated O(n^2) over the shared input",
+                            big_o_space="O(1) auxiliary",
+                            what="Both loops walk the same collection or bound.",
+                            how="Pre-index the inner lookup, memoise repeated work, or merge the "
+                            "two traversals into one pass.",
+                            confidence="high",
+                            assumptions="Both loops share the bound "
+                            f"`{inner_bound}`; assumes no early exit, break, or index reuse "
+                            "escapes the product. Static estimate from loop structure, not a "
+                            "mathematically proven bound.",
+                        )
+                    )
+                else:
+                    findings.append(
+                        _finding(
+                            relative,
+                            source,
+                            node,
+                            "Nested iteration over independent inputs; runtime can grow with "
+                            "the product of both iteration counts.",
+                            big_o_time="Estimated O(n*m) over independent iteration counts",
+                            big_o_space="O(1) auxiliary",
+                            what="Nested iteration over two input dimensions.",
+                            how="Reduce repeated work, pre-index lookups, or combine the "
+                            "traversals.",
+                            confidence="medium",
+                            assumptions="Inner bound `"
+                            + (inner_bound or "unknown")
+                            + "` differs from outer bound `"
+                            + (outer_bound or "unknown")
+                            + "`; assumes both loops run to completion and the iteration counts "
+                            "are independent. Static estimate, not a proven bound.",
+                        )
+                    )
         if node.type in CALL_TYPES:
             name = _callee_name(node, source).lower()
-            loop_depth = _enclosing_loop_depth(node)
+            loop_depth = len(_enclosing_loops(node))
             if name in SLOW_CALLS and loop_depth:
                 findings.append(
                     _finding(
@@ -218,10 +365,14 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         node,
                         f"`{name}` is called inside a loop and may repeat I/O for each iteration.",
                         severity=Severity.HIGH,
-                        big_o_time="O(n) calls, plus I/O latency per iteration",
+                        big_o_time="Estimated O(n) calls, plus I/O latency per iteration",
                         big_o_space="O(1) auxiliary",
                         what="Repeated database or network work.",
-                        how="Batch the operation or move it outside the loop when semantics allow.",
+                        how="Batch the operation or move it outside the loop when semantics "
+                        "allow.",
+                        confidence="high",
+                        assumptions="Assumes each call performs real I/O; the per-call latency "
+                        "is not statically known. Estimate, not a proven bound.",
                     )
                 )
             elif name in GROWING_CALLS and loop_depth:
@@ -232,10 +383,13 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         node,
                         f"`{name}` grows a collection inside a loop, so memory use scales with "
                         "the number of iterations.",
-                        big_o_time="O(n)",
-                        big_o_space="O(n) for the growing collection",
+                        big_o_time="Estimated O(n)",
+                        big_o_space="Estimated O(n) for the growing collection",
                         what="A collection receives one or more entries per loop iteration.",
                         how="Stream results or avoid retaining values that are no longer needed.",
+                        confidence="high",
+                        assumptions="Assumes entries are retained for the lifetime of the "
+                        "collection and not trimmed. Static estimate, not a proven bound.",
                     )
                 )
             elif name in SORT_CALLS:
@@ -245,13 +399,17 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         source,
                         node,
                         "Sorting requires O(n log n) time and may allocate O(n) auxiliary space.",
-                        big_o_time="O(n log n)",
-                        big_o_space="O(n) typical auxiliary space",
+                        big_o_time="O(n log n) for comparison-based sorts (assumed)",
+                        big_o_space="O(n) typical auxiliary space (assumed)",
                         what="Comparison-based sorting of the input collection.",
                         how=(
                             "Avoid sorting if order is unnecessary, or use a bounded "
                             "selection strategy."
                         ),
+                        confidence="medium",
+                        assumptions="Assumes a comparison-based sort such as Timsort or "
+                        "introsort; radix/hashing-based sorts or already-sorted inputs may "
+                        "behave differently. The concrete implementation is not verified.",
                     )
                 )
 
@@ -274,8 +432,13 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         big_o_space="O(recursion depth)",
                         what=f"Recursive invocation of `{function_name}`.",
                         how=(
-                            "Prove a strict decreasing measure and bounded depth, or use iteration."
+                            "Prove a strict decreasing measure and bounded depth, or use "
+                            "iteration."
                         ),
+                        confidence="medium",
+                        assumptions="The recurrence (branching factor and decreasing measure) "
+                        "cannot be determined statically from this call site, so no Big-O "
+                        "bound is claimed; the space bound assumes one frame per depth level.",
                     )
                 )
                 break
@@ -295,8 +458,7 @@ def index_repo(repo: IngestedRepo) -> RepoIndex:
     parser_cache = {}
     for relative in repo.files:
         path = repo.root / relative
-        suffix = path.suffix.lower()
-        language = LANGUAGES.get(suffix)
+        language = detect_language(path)
         if language is None:
             continue
         try:
@@ -307,7 +469,7 @@ def index_repo(repo: IngestedRepo) -> RepoIndex:
             skipped.append(f"tree-sitter:{relative}:{type(error).__name__}")
             continue
         if tree is None or tree.root_node.has_error:
-            skipped.append(f"tree-sitter-parse:{relative}")
+            skipped.append(f"tree-sitter:syntax error in {relative}")
             continue
         nodes = list(_walk(tree.root_node))
         if len(findings) < max_findings:

@@ -90,11 +90,11 @@ def test_bounded_rg_results_mask_gitleaks_lines(isolated_settings: None) -> None
         SecretRedactor(secret_lines={"buggy.py": {3}}),
     )
     safe = _redact_rg_lines(
-        ["buggy.py:3: API_TOKEN = 'ghp_0123456789abcdef0123456789abcdef0123'"],
+        ["buggy.py:3: API_TOKEN = 'test-only-placeholder-not-a-real-token'"],
         report,
         repo,
     )
-    assert "ghp_0123456789abcdef" not in safe[0]
+    assert "test-only-placeholder-not-a-real-token" not in safe[0]
 
 
 def test_ast_finds_nested_loops_and_recursion(isolated_settings: None) -> None:

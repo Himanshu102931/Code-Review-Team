@@ -2,12 +2,13 @@ import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 from pydantic_graph import End, GraphBuilder, StepContext
 
+from app import store
 from app.agents.models import ModelPlan, make_agent, usage_limits
 from app.agents.prompts import SYSTEM_PROMPT, wrap_untrusted
 from app.agents.router import classify_request
@@ -18,6 +19,7 @@ from app.repo.static_checks import StaticReport, run_static_checks
 from app.schemas import AskRequest, AskResponse, Finding, ReviewMode, Telemetry
 
 EmitEvent = Callable[[str, dict[str, object]], Awaitable[None]]
+HistoryEntry = tuple[str, str]
 
 
 class AnalysisResult(BaseModel):
@@ -35,18 +37,26 @@ class ReviewInput:
     started_at: float
     cache_hit: bool
     emit: EmitEvent
+    history: list[HistoryEntry] = field(default_factory=list)
 
 
-def _result_usage(result: object) -> tuple[int, int, int]:
+def _result_usage(result: object) -> tuple[int, int | None, int | None]:
+    """Return (requests, tokens_in, tokens_out); tokens are None when not measured."""
     usage_value = getattr(result, "usage", None)
     usage = usage_value() if callable(usage_value) else usage_value
     if usage is None:
-        return 1, 0, 0
+        return 1, None, None
     return (
         int(getattr(usage, "requests", 1)),
         int(getattr(usage, "input_tokens", 0)),
         int(getattr(usage, "output_tokens", 0)),
     )
+
+
+def _merge_total(current: int | None, value: int | None) -> int | None:
+    if current is None or value is None:
+        return None
+    return current + value
 
 
 def _redact_rg_lines(lines: list[str], report: StaticReport, repo: IngestedRepo) -> list[str]:
@@ -177,11 +187,11 @@ def _complexity_context(repo: IngestedRepo, report: StaticReport, findings: list
             (
                 line
                 for line in reversed(header_lines[-30:])
-                if re.search(r"\b(?:def|fn|function)\s+([A-Za-z_]\w*)", line)
+                if re.search(r"\b(?:def|fn|function|func)\s+([A-Za-z_]\w*)", line)
             ),
             "",
         )
-        match = re.search(r"\b(?:def|fn|function)\s+([A-Za-z_]\w*)", declaration)
+        match = re.search(r"\b(?:def|fn|function|func)\s+([A-Za-z_]\w*)", declaration)
         if match:
             target_symbols.add(match.group(1))
     caller_matches = {symbol: [] for symbol in target_symbols}
@@ -196,7 +206,9 @@ def _complexity_context(repo: IngestedRepo, report: StaticReport, findings: list
             )
         for number, line in enumerate(source, start=1):
             for symbol, pattern in patterns.items():
-                declaration_pattern = re.compile(rf"\b(?:def|fn|function)\s+{re.escape(symbol)}\b")
+                declaration_pattern = re.compile(
+                    rf"\b(?:def|fn|function|func)\s+{re.escape(symbol)}\b"
+                )
                 if (
                     len(caller_matches[symbol]) < 4
                     and pattern.search(line)
@@ -301,12 +313,16 @@ async def _run_specialist(
     role: str,
     instructions: str,
     emit: EmitEvent,
+    history: list[HistoryEntry] | None = None,
 ) -> tuple[AnalysisResult, ModelPlan, object]:
     await emit("step", {"name": f"{role}_analysis"})
     agent, plan = make_agent(AnalysisResult, auth, role, f"{SYSTEM_PROMPT}\n{instructions}")
     context = _analysis_context(repo, report, mode, query)
+    history_text = "\n".join(f"{entry_role}: {content}" for entry_role, content in history or [])
     prompt = (
         f"Requested mode: {mode.value}\n"
+        f"Conversation history (earlier turns, bounded):\n"
+        f"{wrap_untrusted('conversation history', history_text or '(no earlier turns)')}\n"
         f"User request:\n{wrap_untrusted('user request', query)}\n"
         f"Evidence:\n{wrap_untrusted('repository evidence', context)}"
     )
@@ -320,14 +336,19 @@ async def _run_specialist(
 
 async def _review(input_data: ReviewInput) -> AskResponse:
     await input_data.emit("step", {"name": "routing"})
-    detected_mode, router_plan, router_result = await classify_request(
-        input_data.request.query, input_data.auth, input_data.emit
-    )
-    mode = input_data.request.mode or detected_mode
+    router_plan: ModelPlan | None = None
+    if input_data.request.mode is not None:
+        # An explicit mode skips the router: one focused specialist call.
+        mode = input_data.request.mode
+        calls, tokens_in, tokens_out = 0, None, None
+    else:
+        mode, router_plan, router_result = await classify_request(
+            input_data.request.query, input_data.auth, input_data.emit
+        )
+        calls, tokens_in, tokens_out = _result_usage(router_result)
     await input_data.emit("step", {"name": "static_scan"})
     report = await asyncio.to_thread(run_static_checks, input_data.repo)
-    calls, tokens_in, tokens_out = _result_usage(router_result)
-    plans = [router_plan]
+    plans: list[ModelPlan] = [router_plan] if router_plan is not None else []
     outputs: list[AnalysisResult] = []
 
     if mode == ReviewMode.FULL_REVIEW:
@@ -345,6 +366,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
                         "do not report unrelated issues."
                     ),
                     input_data.emit,
+                    input_data.history,
                 )
             ),
             asyncio.create_task(
@@ -357,6 +379,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
                     "complexity",
                     "Analyze only statically flagged complexity slices and their callers.",
                     input_data.emit,
+                    input_data.history,
                 )
             ),
         ]
@@ -370,10 +393,10 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         for output, plan, result in specialized:
             outputs.append(output)
             plans.append(plan)
-            used, input_tokens, output_tokens = _result_usage(result)
+            used, run_tokens_in, run_tokens_out = _result_usage(result)
             calls += used
-            tokens_in += input_tokens
-            tokens_out += output_tokens
+            tokens_in = _merge_total(tokens_in, run_tokens_in)
+            tokens_out = _merge_total(tokens_out, run_tokens_out)
     else:
         output, plan, result = await _run_specialist(
             input_data.repo,
@@ -384,13 +407,14 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             "complexity" if mode == ReviewMode.COMPLEXITY else "analysis",
             f"Answer only in {mode.value} mode.",
             input_data.emit,
+            input_data.history,
         )
         outputs.append(output)
         plans.append(plan)
-        used, input_tokens, output_tokens = _result_usage(result)
+        used, run_tokens_in, run_tokens_out = _result_usage(result)
         calls += used
-        tokens_in += input_tokens
-        tokens_out += output_tokens
+        tokens_in = _merge_total(tokens_in, run_tokens_in)
+        tokens_out = _merge_total(tokens_out, run_tokens_out)
 
     raw_findings = [finding for output in outputs for finding in output.findings]
     findings = _supported_findings(input_data.repo, report, raw_findings, mode)
@@ -428,6 +452,34 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         if (finding.file, finding.line_start, finding.line_end) not in existing
     )
     answer = "\n\n".join(output.answer.strip() for output in outputs if output.answer.strip())
+    # Persist the exchange: explicit session, or create one so the caller can follow up.
+    session_id = input_data.request.session_id
+    try:
+        if session_id is None:
+            session_id = store.create_session(
+                input_data.auth.key_id,
+                input_data.repo.repo_id,
+                input_data.request.query[:80],
+            )
+        store.append_exchange(
+            session_id,
+            input_data.auth.key_id,
+            input_data.request.query,
+            answer,
+        )
+    except FileNotFoundError:
+        # Session vanished mid-request (deleted concurrently): start a fresh one.
+        session_id = store.create_session(
+            input_data.auth.key_id,
+            input_data.repo.repo_id,
+            input_data.request.query[:80],
+        )
+        store.append_exchange(
+            session_id,
+            input_data.auth.key_id,
+            input_data.request.query,
+            answer,
+        )
     telemetry = Telemetry(
         latency_ms=int((time.perf_counter() - input_data.started_at) * 1000),
         llm_calls=calls,
@@ -439,7 +491,13 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         scanners_ran=report.scanners_ran,
         scanners_skipped=report.scanners_skipped,
     )
-    return AskResponse(mode=mode, answer=answer, findings=findings, telemetry=telemetry)
+    return AskResponse(
+        mode=mode,
+        answer=answer,
+        findings=findings,
+        telemetry=telemetry,
+        session_id=session_id,
+    )
 
 
 _graph = GraphBuilder(input_type=ReviewInput, output_type=AskResponse)
