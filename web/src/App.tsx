@@ -1,0 +1,313 @@
+import { useRef, useState, type FormEvent } from "react";
+
+type Severity = "critical" | "high" | "medium" | "low" | "info";
+type Finding = {
+  file: string;
+  line_start: number;
+  line_end: number;
+  evidence_snippet: string;
+  severity: Severity;
+  explanation: string;
+  category: string;
+  big_o_time?: string | null;
+  big_o_space?: string | null;
+  what?: string | null;
+  where?: string | null;
+  how?: string | null;
+  confidence?: string | null;
+  assumptions?: string | null;
+};
+type Telemetry = {
+  latency_ms: number;
+  ttft_ms?: number | null;
+  llm_calls: number;
+  tokens_in?: number | null;
+  tokens_out?: number | null;
+  cache_hit: boolean;
+  scanners_ran: string[];
+  scanners_skipped: string[];
+};
+type Ingest = {
+  repo_id: string;
+  commit_sha: string;
+  file_count: number;
+  languages: string[];
+  static_findings: Finding[];
+  scanners_ran: string[];
+  scanners_skipped: string[];
+  cache_hit: boolean;
+  telemetry: Telemetry;
+};
+type ReviewResult = {
+  mode: string;
+  answer: string;
+  findings: Finding[];
+  session_id?: string | null;
+  telemetry: Telemetry;
+};
+type Mode = "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
+type ChatEntry = { role: "user" | "assistant"; content: string };
+
+const modes: { id: Mode; label: string }[] = [
+  { id: "qa", label: "Auto" },
+  { id: "summary", label: "Overview" },
+  { id: "bugs", label: "Bugs" },
+  { id: "security", label: "Security" },
+  { id: "complexity", label: "Big-O" },
+  { id: "full_review", label: "Full report" },
+];
+
+function getErrorMessage(payload: unknown): string {
+  if (typeof payload === "object" && payload !== null && "detail" in payload) {
+    const detail = (payload as { detail: unknown }).detail;
+    return typeof detail === "string" ? detail : JSON.stringify(detail);
+  }
+  return "The request failed. Check the API address and credentials.";
+}
+
+function severityRank(severity: Severity): number {
+  return { critical: 0, high: 1, medium: 2, low: 3, info: 4 }[severity];
+}
+
+export default function App() {
+  const [apiBase, setApiBase] = useState("http://127.0.0.1:8000");
+  const [apiKey, setApiKey] = useState("");
+  const [provider, setProvider] = useState("");
+  const [providerKey, setProviderKey] = useState("");
+  const [repoUrl, setRepoUrl] = useState("");
+  const [repo, setRepo] = useState<Ingest | null>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [query, setQuery] = useState("");
+  const [mode, setMode] = useState<Mode>("qa");
+  const [messages, setMessages] = useState<ChatEntry[]>([]);
+  const [answer, setAnswer] = useState("");
+  const [findings, setFindings] = useState<Finding[]>([]);
+  const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState("");
+  const [error, setError] = useState("");
+  const [sessionId, setSessionId] = useState("");
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const headers = () => {
+    if (!apiKey.trim()) throw new Error("Enter your service API key to continue.");
+    const value: Record<string, string> = { "X-API-Key": apiKey.trim() };
+    if (providerKey.trim()) {
+      if (!provider) throw new Error("Choose a provider for the provider key.");
+      value["X-Provider"] = provider;
+      value["X-Provider-Key"] = providerKey.trim();
+    }
+    return value;
+  };
+
+  async function ingest(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
+    setStep("Ingesting repository");
+    setRepo(null);
+    setMessages([]);
+    setFindings([]);
+    setAnswer("");
+    setSessionId("");
+    try {
+      const requestHeaders = headers();
+      const body = new FormData();
+      if (file) body.append("file", file);
+      else body.append("url", repoUrl.trim());
+      const response = await fetch(`${apiBase.replace(/\/$/, "")}/v1/repos/ingest`, {
+        method: "POST",
+        headers: requestHeaders,
+        body,
+      });
+      const payload: unknown = await response.json();
+      if (!response.ok) throw new Error(getErrorMessage(payload));
+      const data = payload as Ingest;
+      setRepo(data);
+      setFindings(data.static_findings);
+      setTelemetry(data.telemetry);
+      setStep("");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Repository ingestion failed.");
+      setStep("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function ask(event: FormEvent) {
+    event.preventDefault();
+    const question = query.trim();
+    if (!question || !repo || busy) return;
+    setError("");
+    setQuery("");
+    setMessages((current) => [...current, { role: "user", content: question }]);
+    setAnswer("");
+    setBusy(true);
+    setStep("Preparing relevant evidence");
+    try {
+      const requestHeaders = { ...headers(), "Content-Type": "application/json" };
+      const response = await fetch(`${apiBase.replace(/\/$/, "")}/v1/agent/ask`, {
+        method: "POST",
+        headers: requestHeaders,
+        body: JSON.stringify({
+          repo_id: repo.repo_id,
+          ...(sessionId ? { session_id: sessionId } : {}),
+          query: question,
+          mode,
+        }),
+      });
+      if (!response.ok) {
+        const payload: unknown = await response.json();
+        throw new Error(getErrorMessage(payload));
+      }
+      if (!response.body) throw new Error("The API did not return a review stream.");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamed = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          let eventType = "message";
+          const dataLines: string[] = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) eventType = line.slice(6).trim();
+            if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+          if (dataLines.length) {
+            const payload = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+            if (eventType === "step") setStep(String(payload.name ?? "Reviewing"));
+            if (eventType === "token") {
+              streamed += String(payload.text ?? "");
+              setAnswer(streamed);
+            }
+            if (eventType === "result") {
+              const result = payload as unknown as ReviewResult;
+              setAnswer(result.answer);
+              setFindings(result.findings);
+              setTelemetry(result.telemetry);
+              if (result.session_id) setSessionId(result.session_id);
+              setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
+            }
+            if (eventType === "error") throw new Error(String(payload.detail ?? "Review failed."));
+          }
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+      setStep("");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Review request failed.");
+      setStep("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const visibleFindings = [...findings].sort(
+    (left, right) => severityRank(left.severity) - severityRank(right.severity),
+  );
+
+  return (
+    <main className="shell">
+      <header className="topbar">
+        <a className="brand" href="#top" aria-label="Code Review Team home">
+          <span className="brand-mark">CRT</span>
+          <span>Code Review Team</span>
+        </a>
+        <nav className="mode-nav" aria-label="Review mode">
+          {modes.map((item) => (
+            <button
+              className={mode === item.id ? "mode active" : "mode"}
+              key={item.id}
+              onClick={() => setMode(item.id)}
+              type="button"
+              aria-pressed={mode === item.id}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <details className="connection-menu">
+          <summary>API connection</summary>
+          <div className="connection-panel">
+            <label>API address<input value={apiBase} onChange={(event) => setApiBase(event.target.value)} /></label>
+            <label>Service API key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} /></label>
+            <div className="provider-row">
+              <label>Provider<select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="">Server default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
+              <label>Optional provider key<input type="password" autoComplete="off" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} /></label>
+            </div>
+            <p>Keys stay in this page session and are sent only to the API address above.</p>
+          </div>
+        </details>
+      </header>
+
+      <section className={repo ? "hero compact" : "hero"} id="top">
+        {!repo && <><p className="eyebrow">Repository understanding · code evidence · review</p><h1>REVIEW<br />THE REAL<br /><em>CODE.</em></h1></>}
+        <form className="ingest-form" onSubmit={ingest}>
+          <div className="source-switch">
+            <label className={!file ? "source selected" : "source"}>
+              <input type="radio" checked={!file} onChange={() => { setFile(null); if (fileInput.current) fileInput.current.value = ""; }} /> GitHub URL
+            </label>
+            <button type="button" className={file ? "source selected" : "source"} onClick={() => fileInput.current?.click()}>
+              ZIP upload {file ? `· ${file.name}` : ""}
+            </button>
+            <input ref={fileInput} className="visually-hidden" type="file" accept=".zip,application/zip" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
+          </div>
+          <div className="url-row">
+            <input aria-label="Public GitHub repository URL" placeholder="https://github.com/owner/repository" value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} disabled={Boolean(file)} />
+            <button className="primary-button" type="submit" disabled={busy || (!file && !repoUrl.trim())}>{busy && !repo ? "Scanning…" : "Analyze →"}</button>
+          </div>
+          <div className="ingest-foot"><span>Public GitHub repositories or ZIP archives up to 50 MB</span>{step && <span className="step-state"><i />{step}</span>}</div>
+        </form>
+      </section>
+
+      {error && <div className="error-banner" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+
+      {repo && <>
+        <section className="repo-strip" aria-label="Repository summary">
+          <div><span className="strip-label">REPOSITORY</span><strong>{repoUrl.split("/").filter(Boolean).slice(-2).join("/") || file?.name || repo.repo_id}</strong><code>{repo.commit_sha.slice(0, 12)}</code></div>
+          <div><span className="strip-label">FILES</span><strong>{repo.file_count}</strong></div>
+          <div><span className="strip-label">LANGUAGES</span><strong>{repo.languages.join(" · ") || "Not detected"}</strong></div>
+          <div><span className="strip-label">SCAN</span><strong>{repo.cache_hit ? "Cached" : "Complete"}</strong></div>
+        </section>
+
+        <div className="pipeline"><span className={step.includes("Ingest") ? "pipeline-active" : ""}>01 · INGEST</span><b /> <span className={step.toLowerCase().includes("evidence") ? "pipeline-active" : ""}>02 · INDEX & SCAN</span><b /> <span className={busy ? "pipeline-active" : ""}>03 · AGENT REVIEW</span>{step && <small>{step}</small>}</div>
+
+        <section className="workbench">
+          <aside className="findings-panel">
+            <div className="panel-heading"><div><span className="eyebrow">SOURCE EVIDENCE</span><h2>Findings</h2></div><span className="count">{visibleFindings.length}</span></div>
+            <div className="findings-list">
+              {visibleFindings.length ? visibleFindings.map((finding, index) => (
+                <article className="finding" key={`${finding.file}:${finding.line_start}:${index}`}>
+                  <div className="finding-top"><span className={`severity ${finding.severity}`}>{finding.severity}</span><span className="category">{finding.category}</span></div>
+                  <a className="file-cite" href={`#finding-${index}`}>{finding.file}:{finding.line_start}{finding.line_end !== finding.line_start ? `–${finding.line_end}` : ""}</a>
+                  <p>{finding.explanation}</p>
+                  <pre id={`finding-${index}`}><code>{finding.evidence_snippet}</code></pre>
+                  {finding.category === "complexity" && <div className="complexity"><div><b>Time</b><code>{finding.big_o_time ?? "Estimate unavailable"}</code></div><div><b>Space</b><code>{finding.big_o_space ?? "Estimate unavailable"}</code></div>{finding.what && <p><b>What</b> {finding.what}</p>}{finding.where && <p><b>Where</b> {finding.where}</p>}{finding.how && <p><b>How</b> {finding.how}</p>}{finding.assumptions && <p><b>Assumptions</b> {finding.assumptions}</p>}</div>}
+                </article>
+              )) : <div className="empty-state"><span className="empty-rule" /><p>No findings were returned for this repository scan.</p></div>}
+            </div>
+            {(repo.scanners_ran.length > 0 || repo.scanners_skipped.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p>{repo.scanners_skipped.length > 0 && <p>Skipped: {repo.scanners_skipped.join("; ")}</p>}</details>}
+          </aside>
+
+          <section className="chat-panel" aria-label="Repository questions">
+            <div className="chat-header"><div><span className="eyebrow">REPOSITORY SESSION</span><h2>Ask the code</h2></div><span className="session-state">{sessionId ? "Session saved" : "Ready"}</span></div>
+            <div className="chat-body" aria-live="polite">
+              {messages.length === 0 && !answer ? <div className="chat-welcome"><div className="prompt-mark">/</div><h3>Start with a question.</h3><p>Ask what the project does, where a feature lives, or request a focused review.</p><div className="suggestions">{["What does this project implement?", "Review security issues", "Explain the main performance risks"].map((suggestion) => <button key={suggestion} type="button" onClick={() => setQuery(suggestion)}>{suggestion}<span>↗</span></button>)}</div></div> : <>{messages.map((message, index) => <div className={`message ${message.role}`} key={`${message.role}-${index}`}><span>{message.role === "user" ? "YOU" : "REVIEW TEAM"}</span><p>{message.content}</p></div>)}{answer && !messages.some((message) => message.role === "assistant" && message.content === answer) && <div className="message assistant"><span>REVIEW TEAM</span><p>{answer}</p></div>}{busy && !answer && <div className="thinking"><i />{step || "Reviewing repository evidence"}</div>}</>}
+            </div>
+            <form className="ask-form" onSubmit={ask}><textarea aria-label="Ask about this repository" placeholder="Ask about the implementation…" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} disabled={busy} rows={2} /><button className="send-button" aria-label="Send question" type="submit" disabled={busy || !query.trim()}>↑</button><span className="ask-hint">Enter to send · Shift + Enter for new line</span></form>
+          </section>
+        </section>
+
+        {telemetry && <footer className="telemetry">[ LATENCY: {(telemetry.latency_ms / 1000).toFixed(2)}s · TTFT: {telemetry.ttft_ms == null ? "NOT MEASURED" : `${(telemetry.ttft_ms / 1000).toFixed(2)}s`} · CALLS: {telemetry.llm_calls} · TOKENS: {telemetry.tokens_in == null || telemetry.tokens_out == null ? "NOT MEASURED" : `${telemetry.tokens_in + telemetry.tokens_out}`} · CACHE: {telemetry.cache_hit ? "HIT" : "MISS"} ]</footer>}
+      </>}
+      <footer className="page-footer"><span>CODE REVIEW TEAM</span><span>Evidence from the submitted implementation</span></footer>
+    </main>
+  );
+}
