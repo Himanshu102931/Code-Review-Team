@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { useRef, useState, type FormEvent } from "react";
 
 type Severity = "critical" | "high" | "medium" | "low" | "info";
@@ -45,7 +46,7 @@ type ReviewResult = {
   session_id?: string | null;
   telemetry: Telemetry;
 };
-type Mode = "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
+type Mode = "auto" | "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
 type ChatEntry = { role: "user" | "assistant"; content: string };
 type ConnectionSettings = {
   apiBase: string;
@@ -64,8 +65,13 @@ type Session = {
   message_count: number;
 };
 
+const progress: Record<string, string> = {
+  accepted: "Review accepted", routing: "Selecting review mode", static_scan: "Checking source files",
+  analysis_analysis: "Reviewing code", complexity_analysis: "Estimating complexity",
+};
+
 const modes: { id: Mode; label: string }[] = [
-  { id: "qa", label: "Auto" },
+  { id: "auto", label: "Auto" },
   { id: "summary", label: "Overview" },
   { id: "bugs", label: "Bugs" },
   { id: "security", label: "Security" },
@@ -91,7 +97,7 @@ const connectionStorageKey = "code-review-team.connection.v1";
 
 function readConnectionSettings(): ConnectionSettings & { saved: boolean } {
   const defaults = {
-    apiBase: "http://127.0.0.1:8000",
+    apiBase: import.meta.env.DEV ? "http://127.0.0.1:8000" : window.location.origin,
     apiKey: "",
     provider: "",
     providerKey: "",
@@ -226,7 +232,7 @@ export default function App() {
   const [repo, setRepo] = useState<Ingest | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [query, setQuery] = useState("");
-  const [mode, setMode] = useState<Mode>("qa");
+  const [mode, setMode] = useState<Mode>("auto");
   const [dark, setDark] = useState(false);
   const [messages, setMessages] = useState<ChatEntry[]>([]);
   const [answer, setAnswer] = useState("");
@@ -234,6 +240,9 @@ export default function App() {
   const [findingFilter, setFindingFilter] = useState<FindingFilter>("all");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
+  const [shown, setShown] = useState(25);
+  const [checking, setChecking] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState("");
   const [error, setError] = useState("");
@@ -274,7 +283,27 @@ export default function App() {
     }
   }
 
+  async function checkConnection() {
+    setChecking(true);
+    setConnectionStatus("");
+    try {
+      const { "X-API-Key": key } = headers();
+      const response = await fetch(apiBase.trim().replace(/\/$/, "") + "/v1/sessions", {
+        headers: { "X-API-Key": key }, signal: AbortSignal.timeout(10000),
+      });
+      const payload = await readApiPayload(response);
+      if (!response.ok) throw new Error(getErrorMessage(payload));
+      if (!Array.isArray((payload as { sessions?: unknown }).sessions)) throw new Error("Unexpected API response.");
+      setConnectionStatus("Service key accepted. AI provider not tested.");
+    } catch (caught) {
+      setConnectionStatus(requestErrorMessage(caught, "Connection check failed.", apiBase));
+    } finally {
+      setChecking(false);
+    }
+  }
+
   function markConnectionChanged() {
+    setConnectionStatus("");
     try {
       window.sessionStorage.removeItem(connectionStorageKey);
     } catch {
@@ -325,6 +354,7 @@ export default function App() {
       setSessionId(session.id);
       setSessionTitle(session.title || "Saved conversation");
       setRepo(null);
+      setShown(25);
       setFindings([]);
       setFindingFilter("all");
       setSeverityFilter("all");
@@ -345,15 +375,7 @@ export default function App() {
     setError("");
     setBusy(true);
     setStep("Ingesting repository");
-    setRepo(null);
-    setRepoLabel(repositoryLabel(repoUrl.trim(), file));
-    setMessages([]);
-    setFindings([]);
-    setFindingFilter("all");
-    setSeverityFilter("all");
-    setAnswer("");
-    setSessionId("");
-    setSessionTitle("");
+    const nextLabel = repositoryLabel(repoUrl.trim(), file);
     try {
       const requestHeaders = headers();
       const body = new FormData();
@@ -367,7 +389,15 @@ export default function App() {
       const payload = await readApiPayload(response);
       if (!response.ok) throw new Error(getErrorMessage(payload));
       const data = payload as Ingest;
+      setRepoLabel(nextLabel);
+      setMessages([]);
+      setFindingFilter("all");
+      setSeverityFilter("all");
+      setAnswer("");
+      setSessionId("");
+      setSessionTitle("");
       setRepo(data);
+      setShown(25);
       setFindings(data.static_findings);
       setTelemetry(data.telemetry);
       setStep("");
@@ -398,7 +428,7 @@ export default function App() {
           ...(repo ? { repo_id: repo.repo_id } : {}),
           ...(sessionId ? { session_id: sessionId } : {}),
           query: question,
-          mode,
+          ...(mode === "auto" ? {} : { mode }),
         }),
       });
       if (!response.ok) {
@@ -426,7 +456,7 @@ export default function App() {
           }
           if (dataLines.length) {
             const payload = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
-            if (eventType === "step") setStep(String(payload.name ?? "Reviewing"));
+            if (eventType === "step") setStep(progress[String(payload.name)] ?? "Reviewing code");
             if (eventType === "token") {
               streamed += String(payload.text ?? "");
               setAnswer(streamed);
@@ -434,6 +464,7 @@ export default function App() {
             if (eventType === "result") {
               const result = payload as unknown as ReviewResult;
               setAnswer(result.answer);
+              setShown(25);
               setFindings(result.findings);
               setTelemetry(result.telemetry);
               if (result.session_id) setSessionId(result.session_id);
@@ -454,6 +485,9 @@ export default function App() {
       }
       setStep("");
     } catch (caught) {
+      setQuery(question);
+      setMessages(current => current.slice(0, -1));
+      setAnswer("");
       setError(requestErrorMessage(caught, "Review request failed.", apiBase));
       setStep("");
     } finally {
@@ -473,19 +507,6 @@ export default function App() {
           <span className="brand-mark">CRT</span>
           <span>Code Review Team</span>
         </a>
-        <nav className="mode-nav" aria-label="Review mode">
-          {modes.map((item) => (
-            <button
-              className={mode === item.id ? "mode active" : "mode"}
-              key={item.id}
-              onClick={() => setMode(item.id)}
-              type="button"
-              aria-pressed={mode === item.id}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
         <details className="connection-menu">
           <summary>API connection</summary>
           <div className="connection-panel">
@@ -495,11 +516,13 @@ export default function App() {
               <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
               <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
             </div>
-            <p>The service key authenticates with your backend. A provider key enables AI review when no provider key is set on the server.</p>
+            <p>Your service key unlocks scans and saved sessions. Ask the server owner for one. For local setup, run <code>uv run python scripts/create_api_key.py create --label local</code> in backend. A provider key is only needed for AI when the server has none.</p>
             <div className="connection-save-row">
+              <button type="button" className="connection-save" disabled={checking} onClick={checkConnection}>{checking ? "Checking…" : "Check connection"}</button>
               <button className="connection-save" type="button" onClick={saveConnection}>{connectionSaved ? "Saved" : "Save settings"}</button>
               {connectionSaved && <span role="status">Saved for this tab</span>}
             </div>
+            {connectionStatus && <p role="status">{connectionStatus}</p>}
           </div>
         </details>
         <button className="theme-button" type="button" onClick={() => setDark((current) => !current)} aria-pressed={dark}>{dark ? "Light" : "Dark"}</button>
@@ -548,20 +571,20 @@ export default function App() {
 
         <section className="workbench">
           <aside className="findings-panel">
-            <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div><span className="count">{visibleFindings.length}</span></div>
+            <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div><span className="count">{Math.min(shown, visibleFindings.length)} of {visibleFindings.length}</span></div>
             <nav className="finding-filters" aria-label="Filter findings">
               {findingFilters.map((filter) => {
                 const count = findings.filter((finding) => matchesFindingFilter(finding, filter.id)).length;
-                return <button key={filter.id} type="button" className={findingFilter === filter.id ? "finding-filter active" : "finding-filter"} aria-pressed={findingFilter === filter.id} onClick={() => setFindingFilter(filter.id)}>{filter.label}<span>{count}</span></button>;
+                return <button key={filter.id} type="button" className={findingFilter === filter.id ? "finding-filter active" : "finding-filter"} aria-pressed={findingFilter === filter.id} onClick={() => { setFindingFilter(filter.id); setShown(25); }}>{filter.label}<span>{count}</span></button>;
               })}
             </nav>
             <label className="severity-select">Severity
-              <select aria-label="Filter by severity" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value as SeverityFilter)}>
+              <select aria-label="Filter by severity" value={severityFilter} onChange={(event) => { setSeverityFilter(event.target.value as SeverityFilter); setShown(25); }}>
                 {severityFilters.map((filter) => <option key={filter.id} value={filter.id}>{filter.label}</option>)}
               </select>
             </label>
             <div className="findings-list">
-              {visibleFindings.length ? visibleFindings.map((finding, index) => (
+              {visibleFindings.length ? visibleFindings.slice(0, shown).map((finding, index) => (
                 <article className="finding" key={`${finding.file}:${finding.line_start}:${index}`}>
                   <div className="finding-top"><span className={`severity ${finding.severity}`}>{finding.severity}</span><span className="category">{finding.category}</span></div>
                   <a className="file-cite" href={`#finding-${index}`}>{finding.file}:{finding.line_start}{finding.line_end !== finding.line_start ? `–${finding.line_end}` : ""}</a>
@@ -571,6 +594,7 @@ export default function App() {
                 </article>
               )) : <div className="empty-state"><span className="empty-rule" /><p>{findings.length ? "No findings in this category." : "No findings were returned for this repository scan."}</p></div>}
             </div>
+            {shown < visibleFindings.length && <button className="connection-save" type="button" onClick={() => setShown(n => n + 25)}>Show more</button>}
             {repo && (repo.scanners_ran.length > 0 || repo.scanners_skipped.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p>{repo.scanners_skipped.length > 0 && <p>Skipped: {repo.scanners_skipped.join("; ")}</p>}</details>}
           </aside>
 
@@ -579,7 +603,12 @@ export default function App() {
             <div className="chat-body" aria-live="polite">
               {messages.length === 0 && !answer ? <div className="chat-welcome"><div className="prompt-mark">/</div><h3>Start with a question.</h3><p>Ask what the project does, where a feature lives, or request a focused review.</p><div className="suggestions">{["What does this project implement?", "Review security issues", "Explain the main performance risks"].map((suggestion) => <button key={suggestion} type="button" onClick={() => setQuery(suggestion)}>{suggestion}<span>↗</span></button>)}</div></div> : <>{messages.map((message, index) => <div className={`message ${message.role}`} key={`${message.role}-${index}`}><span>{message.role === "user" ? "YOU" : "REVIEW TEAM"}</span><p>{message.content}</p></div>)}{answer && !messages.some((message) => message.role === "assistant" && message.content === answer) && <div className="message assistant"><span>REVIEW TEAM</span><p>{answer}</p></div>}{busy && !answer && <div className="thinking"><i />{step || "Reviewing repository evidence"}</div>}</>}
             </div>
-            <form className="ask-form" onSubmit={ask}><textarea aria-label="Ask about this repository" placeholder="Ask about the implementation…" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} disabled={busy} rows={2} /><button className="send-button" aria-label="Send question" type="submit" disabled={busy || !query.trim()}>↑</button><span className="ask-hint">Enter to send · Shift + Enter for new line</span></form>
+            <label className="severity-select review-mode">Review mode
+              <select value={mode} onChange={event => setMode(event.target.value as Mode)} disabled={busy}>
+                {modes.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+              </select>
+            </label>
+            <form className="ask-form" onSubmit={ask}><textarea aria-label="Ask about this repository" placeholder="Ask about the implementation…" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} disabled={busy} rows={2} /><button className="send-button" aria-label="Send question" type="submit" disabled={busy || !query.trim()}>↑</button><span className="ask-hint">Enter to send · Shift + Enter for new line</span></form>
           </section>
         </section>
 

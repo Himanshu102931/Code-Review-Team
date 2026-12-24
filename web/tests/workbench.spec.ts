@@ -1,0 +1,51 @@
+import { expect, test } from "@playwright/test";
+
+test("dark controls, connection, pagination and question submission", async ({ page, baseURL }) => {
+  const findings = Array.from({ length: 51 }, (_, i) => ({
+    category: "lint", severity: "low", file: "app.py", line_start: i + 1, line_end: i + 1,
+    evidence_snippet: "pass", explanation: "Example",
+  }));
+  const telemetry = { latency_ms: 1, llm_calls: 0, cache_hit: false };
+  await page.route("https://fonts.**/*", route => route.abort());
+  await page.route("**/v1/sessions", route => route.fulfill({ json: { sessions: [] } }));
+  await page.route("**/v1/repos/ingest", route => route.fulfill({ json: {
+    repo_id: "fixture", commit_sha: "0123456789", file_count: 1, languages: ["python"],
+    static_findings: findings, scanners_ran: [], scanners_skipped: [], telemetry,
+  }}));
+  const sent: Record<string, unknown>[] = [];
+  await page.route("**/v1/agent/ask", route => {
+    sent.push(route.request().postDataJSON());
+    if (sent.length === 1) return route.fulfill({ status: 503, json: { detail: "busy" } });
+    return route.fulfill({ contentType: "text/event-stream",
+      body: "event: result\ndata: " + JSON.stringify({answer: "Received", findings, telemetry}) + "\n\n" });
+  });
+  await page.goto("/");
+  await page.getByText("Dark", {exact:true}).click();
+  const url = page.getByLabel("Public GitHub repository URL");
+  await url.fill("https://github.com/example/demo");
+  await expect(url).toHaveCSS("color", "rgb(241, 238, 231)");
+  expect(await url.evaluate(el => getComputedStyle(el,"::placeholder").color)).toBe("rgb(183, 181, 170)");
+  await page.getByText("API connection").click();
+  await expect(page.getByLabel("Backend API address")).toHaveValue(baseURL!);
+  await page.getByLabel("Service API key").fill("synthetic");
+  await page.getByText("Check connection").click();
+  await expect(page.getByText(/Service key accepted/)).toBeVisible();
+  await page.getByText("API connection").click();
+  await page.getByText("Analyze \u2192").click();
+  await expect(page.locator("article")).toHaveCount(25);
+  await page.getByText("Show more").click();
+  await expect(page.locator("article")).toHaveCount(50);
+  await page.getByLabel("Filter by severity").selectOption("low");
+  await expect(page.locator("article")).toHaveCount(25);
+  const box = page.getByLabel("Ask about this repository");
+  await box.fill("Explain");
+  await box.press("Shift+Enter");
+  await expect(box).toHaveValue("Explain\n");
+  await box.press("Enter");
+  await expect(box).toHaveValue("Explain");
+  expect(sent[0]).not.toHaveProperty("mode");
+  await page.getByLabel("Review mode").selectOption("summary");
+  await box.press("Enter");
+  await expect(page.getByText("Received",{exact:true})).toBeVisible();
+  expect(sent[1].mode).toBe("summary");
+});

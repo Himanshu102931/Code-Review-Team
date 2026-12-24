@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" role="img" aria-label="CRT">
+  <rect width="36" height="36" fill="#14452f"/>
+  <path fill="none" stroke="#f6f2e9" stroke-width="1.3" d="M2 2h32v32H2z"/>
+  <path fill="none" stroke="#f6f2e9" stroke-width="2.4" d="M12 12H6v12h6m3 1V12h6v6h-6m2 0 5 7m1-13h8m-4 0v13"/>
+</svg>
