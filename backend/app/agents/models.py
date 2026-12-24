@@ -34,9 +34,27 @@ class ModelPlan:
 def _google(name: str, api_key: str) -> GoogleModel:
     provider = GoogleProvider(
         api_key=api_key,
-        retry_options=HttpRetryOptions(attempts=2, http_status_codes=[429]),
+        retry_options=HttpRetryOptions(
+            attempts=3,
+            initial_delay=1.0,
+            max_delay=4.0,
+            exp_base=2.0,
+            jitter=0.2,
+            http_status_codes=[429, 500, 502, 503, 504],
+        ),
     )
     return GoogleModel(name, provider=provider)
+
+
+def _gemini_models(settings: Settings, role: str, api_key: str) -> list[tuple[str, object]]:
+    primary = settings.gemini_router_model if role == "router" else settings.gemini_primary_model
+    fallback = settings.gemini_fallback_model
+    if fallback == primary:
+        fallback = (
+            settings.gemini_primary_model if role == "router" else settings.gemini_router_model
+        )
+    names = tuple(dict.fromkeys((primary, fallback)))
+    return [(f"gemini:{name}", _google(name, api_key)) for name in names]
 
 
 def _openai_compatible(
@@ -55,14 +73,10 @@ def _configured_models(
 ) -> list[tuple[str, object, AsyncOpenAI | None]]:
     models: list[tuple[str, object, AsyncOpenAI | None]] = []
     if settings.gemini_api_key and settings.gemini_api_key.get_secret_value().strip():
-        model_name = (
-            settings.gemini_router_model if role == "router" else settings.gemini_primary_model
-        )
-        models.append(
-            (
-                f"gemini:{model_name}",
-                _google(model_name, settings.gemini_api_key.get_secret_value()),
-                None,
+        models.extend(
+            (name, model, None)
+            for name, model in _gemini_models(
+                settings, role, settings.gemini_api_key.get_secret_value()
             )
         )
     if settings.groq_api_key and settings.groq_api_key.get_secret_value().strip():
@@ -90,25 +104,25 @@ def _configured_models(
 
 def _byok_model(
     auth: AuthContext, settings: Settings, role: str
-) -> tuple[str, object, AsyncOpenAI | None]:
+) -> tuple[tuple[str, ...], object, AsyncOpenAI | None]:
     if auth.provider_key is None or auth.provider is None:
         raise ValueError("BYOK provider and key must be supplied together")
     key = auth.provider_key.get_secret_value()
     if auth.provider == "gemini":
-        model_name = (
-            settings.gemini_router_model if role == "router" else settings.gemini_primary_model
-        )
-        return f"gemini:{model_name}", _google(model_name, key), None
+        candidates = _gemini_models(settings, role, key)
+        names, models = zip(*candidates, strict=True)
+        model = models[0] if len(models) == 1 else FallbackModel(models[0], *models[1:])
+        return names, model, None
     model_name = settings.groq_model if auth.provider == "groq" else settings.openrouter_model
     model, client = _openai_compatible(auth.provider, model_name, key)
-    return f"{auth.provider}:{model_name}", model, client
+    return (f"{auth.provider}:{model_name}",), model, client
 
 
 def resolve_model_plan(auth: AuthContext, role: str) -> ModelPlan:
     settings = get_settings()
     if auth.provider_key is not None:
-        name, model, client = _byok_model(auth, settings, role)
-        return ModelPlan(model, (name,), (client,) if client else ())
+        names, model, client = _byok_model(auth, settings, role)
+        return ModelPlan(model, names, (client,) if client else ())
     configured = _configured_models(settings, role)
     if not configured:
         raise ValueError("No LLM provider key is configured; set a server key or use BYOK headers")

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
-from pydantic_graph import End, GraphBuilder, StepContext
+from pydantic_graph import GraphBuilder, StepContext
 
 from app import store
 from app.agents.models import ModelPlan, make_agent, usage_limits
@@ -50,6 +50,18 @@ def _result_usage(result: object) -> tuple[int, int | None, int | None]:
         int(getattr(usage, "requests", 1)),
         int(getattr(usage, "input_tokens", 0)),
         int(getattr(usage, "output_tokens", 0)),
+    )
+
+
+def _result_model_names(result: object) -> list[str]:
+    messages = getattr(result, "new_messages", None)
+    messages = messages() if callable(messages) else []
+    return list(
+        dict.fromkeys(
+            model_id
+            for message in messages
+            if isinstance(model_id := getattr(message, "model_id", None), str) and model_id
+        )
     )
 
 
@@ -336,19 +348,19 @@ async def _run_specialist(
 
 async def _review(input_data: ReviewInput) -> AskResponse:
     await input_data.emit("step", {"name": "routing"})
-    router_plan: ModelPlan | None = None
+    model_used: list[str] = []
     if input_data.request.mode is not None:
         # An explicit mode skips the router: one focused specialist call.
         mode = input_data.request.mode
         calls, tokens_in, tokens_out = 0, None, None
     else:
-        mode, router_plan, router_result = await classify_request(
+        mode, _router_plan, router_result = await classify_request(
             input_data.request.query, input_data.auth, input_data.emit
         )
         calls, tokens_in, tokens_out = _result_usage(router_result)
+        model_used.extend(_result_model_names(router_result))
     await input_data.emit("step", {"name": "static_scan"})
     report = await asyncio.to_thread(run_static_checks, input_data.repo)
-    plans: list[ModelPlan] = [router_plan] if router_plan is not None else []
     outputs: list[AnalysisResult] = []
 
     if mode == ReviewMode.FULL_REVIEW:
@@ -390,15 +402,15 @@ async def _review(input_data: ReviewInput) -> AskResponse:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        for output, plan, result in specialized:
+        for output, _plan, result in specialized:
             outputs.append(output)
-            plans.append(plan)
+            model_used.extend(_result_model_names(result))
             used, run_tokens_in, run_tokens_out = _result_usage(result)
             calls += used
             tokens_in = _merge_total(tokens_in, run_tokens_in)
             tokens_out = _merge_total(tokens_out, run_tokens_out)
     else:
-        output, plan, result = await _run_specialist(
+        output, _plan, result = await _run_specialist(
             input_data.repo,
             report,
             input_data.auth,
@@ -410,7 +422,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             input_data.history,
         )
         outputs.append(output)
-        plans.append(plan)
+        model_used.extend(_result_model_names(result))
         used, run_tokens_in, run_tokens_out = _result_usage(result)
         calls += used
         tokens_in = _merge_total(tokens_in, run_tokens_in)
@@ -486,7 +498,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         cache_hit=input_data.cache_hit or report.cache_hit,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
-        model_used=list(dict.fromkeys(name for plan in plans for name in plan.names)),
+        model_used=list(dict.fromkeys(model_used)),
         filters_applied=list(input_data.repo.filters_applied),
         scanners_ran=report.scanners_ran,
         scanners_skipped=report.scanners_skipped,
@@ -504,9 +516,12 @@ _graph = GraphBuilder(input_type=ReviewInput, output_type=AskResponse)
 
 
 @_graph.step
-async def review_step(ctx: StepContext[None, None, ReviewInput]) -> End[AskResponse]:
-    return End(await _review(ctx.inputs))
+async def review_step(ctx: StepContext[None, None, ReviewInput]) -> AskResponse:
+    return await _review(ctx.inputs)
 
 
-_graph.add(_graph.edge_from(_graph.start_node).to(review_step))
+_graph.add(
+    _graph.edge_from(_graph.start_node).to(review_step),
+    _graph.edge_from(review_step).to(_graph.end_node),
+)
 REVIEW_GRAPH = _graph.build()

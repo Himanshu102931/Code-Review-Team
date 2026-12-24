@@ -9,7 +9,12 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelRequestTimeout,
+)
 from sse_starlette import EventSourceResponse
 from starlette.background import BackgroundTask
 
@@ -161,6 +166,25 @@ def _rate_limit_headers(error: ModelHTTPError) -> dict[str, str]:
     return {key: str(value) for key, value in headers.items() if key.lower() in wanted}
 
 
+def _provider_name(auth: AuthContext, model_name: str | None = None) -> str:
+    if auth.provider:
+        return auth.provider
+    prefix = (model_name or "").partition(":")[0]
+    return prefix if prefix in {"gemini", "groq", "openrouter"} else "server-configured"
+
+
+def _fallback_http_errors(error: BaseException) -> list[ModelHTTPError]:
+    if isinstance(error, ModelHTTPError):
+        return [error]
+    if isinstance(error, BaseExceptionGroup):
+        return [
+            model_error
+            for nested in error.exceptions
+            for model_error in _fallback_http_errors(nested)
+        ]
+    return []
+
+
 def _error_telemetry(started: float, repo: IngestedRepo, llm_calls: int = 0) -> dict[str, object]:
     return Telemetry(
         latency_ms=int((time.perf_counter() - started) * 1000),
@@ -244,6 +268,8 @@ async def _stream_review(
             "error",
             {
                 "detail": f"Review exceeded the {int(timeout_seconds)} second request timeout",
+                "status_code": 504,
+                "provider": _provider_name(auth),
                 "telemetry": _error_telemetry(started, repo, llm_calls_started),
             },
         )
@@ -257,9 +283,34 @@ async def _stream_review(
         yield _event(
             "error",
             {
-                "detail": "LLM provider request failed",
+                "detail": "Provider request failed",
                 "status_code": error.status_code,
+                "provider": _provider_name(auth, error.model_name),
                 "rate_limit_headers": headers,
+                "telemetry": _error_telemetry(started, repo, llm_calls_started),
+            },
+        )
+    except FallbackExceptionGroup as error:
+        failures = _fallback_http_errors(error)
+        last_failure = failures[-1] if failures else None
+        yield _event(
+            "error",
+            {
+                "detail": "All configured provider models failed.",
+                "status_code": last_failure.status_code if last_failure else 503,
+                "provider": _provider_name(
+                    auth, last_failure.model_name if last_failure else None
+                ),
+                "telemetry": _error_telemetry(started, repo, llm_calls_started),
+            },
+        )
+    except (ModelConnectionError, ModelRequestTimeout):
+        yield _event(
+            "error",
+            {
+                "detail": "The provider could not complete the request. Try again shortly.",
+                "status_code": 503,
+                "provider": _provider_name(auth),
                 "telemetry": _error_telemetry(started, repo, llm_calls_started),
             },
         )
@@ -269,7 +320,9 @@ async def _stream_review(
             "No LLM provider key is configured; set a server key or use BYOK headers",
             "BYOK provider and key must be supplied together",
         }:
-            message = "Review input could not be processed. Check the provider settings and try again."
+            message = (
+                "Review input could not be processed. Check the provider settings and try again."
+            )
         yield _event(
             "error",
             {

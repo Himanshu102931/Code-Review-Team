@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     gemini_primary_model: str = "gemini-3.8-flash"
     gemini_router_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_model: str = "gemini-3.5-flash-lite"
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"
     openrouter_api_key: SecretStr | None = None

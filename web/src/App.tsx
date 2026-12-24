@@ -139,7 +139,8 @@ function matchesFindingFilter(finding: Finding, filter: FindingFilter): boolean 
 
 function getErrorMessage(payload: unknown): string {
   if (typeof payload === "object" && payload !== null && "detail" in payload) {
-    let detail = (payload as { detail: unknown }).detail;
+    const data = payload as { detail: unknown; status_code?: unknown; provider?: unknown };
+    let detail = data.detail;
     if (typeof detail === "string") {
       try {
         detail = JSON.parse(detail) as unknown;
@@ -152,13 +153,23 @@ function getErrorMessage(payload: unknown): string {
       detail = nested.detail ?? nested.message ?? detail;
     }
     if (detail === "Invalid API key") {
-      return "This backend does not recognize the saved service key. Create a fresh key in this checkout, then replace the Service API key here and save. Your Gemini key belongs in the Gemini API key field.";
+      return "This backend does not recognize the saved service key. Create a fresh key in this checkout, then replace the Service API key here and save.";
     }
     if (typeof detail === "string" && detail.includes("No LLM provider key is configured")) {
-      return "Repository scanning works, but no AI provider key reached the backend. In API connection, select Gemini, enter your Gemini key in Gemini API key, then save settings.";
+      return "Repository scanning works, but no AI provider key reached the backend. Select your provider, enter its key in the provider key field, then save settings.";
     }
-    if (detail === "LLM provider request failed") {
-      return "The Gemini provider rejected or could not process the request. Check the Gemini key and account access, then try again.";
+    const statusCode = typeof data.status_code === "number" ? data.status_code : undefined;
+    if (statusCode !== undefined) {
+      const provider = typeof data.provider === "string" ? `${data.provider} provider` : "Provider";
+      if ([400, 401, 403].includes(statusCode)) {
+        return `${provider} rejected the credentials or request (${statusCode}). Check the key and request settings.`;
+      }
+      if (statusCode === 404) return `${provider} could not find the configured model (404). Check the model name.`;
+      if (statusCode === 429) return `${provider} rate limit reached (429). Wait briefly, then retry.`;
+      if (statusCode >= 500) return `${provider} is temporarily unavailable (${statusCode}). Try again shortly.`;
+    }
+    if (detail === "Provider request failed") {
+      return "The provider request failed. Check the provider key and model settings, then try again.";
     }
     return typeof detail === "string" ? detail : JSON.stringify(detail);
   }
@@ -392,7 +403,7 @@ export default function App() {
       });
       if (!response.ok) {
         const payload = await readApiPayload(response);
-        throw new Error(getErrorMessage(payload));
+        throw new Error(getErrorMessage({ ...(payload as object), status_code: response.status }));
       }
       if (!response.body) throw new Error("The API did not return a review stream.");
       const reader = response.body.getReader();
@@ -431,7 +442,11 @@ export default function App() {
               void refreshSessions(requestHeaders).catch(() => undefined);
             }
             if (eventType === "error") {
-              throw new Error(getErrorMessage({ detail: payload.detail ?? "Review failed." }));
+              throw new Error(getErrorMessage({
+                detail: payload.detail ?? "Review failed.",
+                status_code: payload.status_code,
+                provider: payload.provider,
+              }));
             }
           }
           boundary = buffer.indexOf("\n\n");
