@@ -47,6 +47,12 @@ type ReviewResult = {
 };
 type Mode = "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
 type ChatEntry = { role: "user" | "assistant"; content: string };
+type ConnectionSettings = {
+  apiBase: string;
+  apiKey: string;
+  provider: string;
+  providerKey: string;
+};
 type FindingFilter = "all" | "bugs" | "security" | "complexity" | "quality";
 type SeverityFilter = "all" | Severity;
 type Session = {
@@ -81,6 +87,47 @@ const severityFilters: { id: SeverityFilter; label: string }[] = [
   { id: "low", label: "Low" },
   { id: "info", label: "Info" },
 ];
+const connectionStorageKey = "code-review-team.connection.v1";
+
+function readConnectionSettings(): ConnectionSettings & { saved: boolean } {
+  const defaults = {
+    apiBase: "http://127.0.0.1:8000",
+    apiKey: "",
+    provider: "",
+    providerKey: "",
+    saved: false,
+  };
+  try {
+    const raw = window.sessionStorage.getItem(connectionStorageKey);
+    if (!raw) return defaults;
+    const saved = JSON.parse(raw) as Partial<ConnectionSettings>;
+    return {
+      apiBase: typeof saved.apiBase === "string" ? saved.apiBase : defaults.apiBase,
+      apiKey: typeof saved.apiKey === "string" ? saved.apiKey : "",
+      provider: ["gemini", "groq", "openrouter"].includes(saved.provider ?? "")
+        ? saved.provider!
+        : "",
+      providerKey: typeof saved.providerKey === "string" ? saved.providerKey : "",
+      saved: true,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+async function readApiPayload(response: Response): Promise<unknown> {
+  const text = await response.text();
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    if (response.headers.get("content-type")?.includes("text/html") || text.trimStart().startsWith("<")) {
+      throw new Error(
+        "This address returned the web page. Set API address to the backend, usually http://127.0.0.1:8000.",
+      );
+    }
+    throw new Error("The backend returned an unreadable response. Check its logs.");
+  }
+}
 
 function matchesFindingFilter(finding: Finding, filter: FindingFilter): boolean {
   if (filter === "all") return true;
@@ -92,10 +139,39 @@ function matchesFindingFilter(finding: Finding, filter: FindingFilter): boolean 
 
 function getErrorMessage(payload: unknown): string {
   if (typeof payload === "object" && payload !== null && "detail" in payload) {
-    const detail = (payload as { detail: unknown }).detail;
+    let detail = (payload as { detail: unknown }).detail;
+    if (typeof detail === "string") {
+      try {
+        detail = JSON.parse(detail) as unknown;
+      } catch {
+        // Keep ordinary backend messages as-is.
+      }
+    }
+    if (typeof detail === "object" && detail !== null) {
+      const nested = detail as { detail?: unknown; message?: unknown };
+      detail = nested.detail ?? nested.message ?? detail;
+    }
+    if (detail === "Invalid API key") {
+      return "This backend does not recognize the saved service key. Create a fresh key in this checkout, then replace the Service API key here and save. Your Gemini key belongs in the Gemini API key field.";
+    }
+    if (typeof detail === "string" && detail.includes("No LLM provider key is configured")) {
+      return "Repository scanning works, but no AI provider key reached the backend. In API connection, select Gemini, enter your Gemini key in Gemini API key, then save settings.";
+    }
+    if (detail === "LLM provider request failed") {
+      return "The Gemini provider rejected or could not process the request. Check the Gemini key and account access, then try again.";
+    }
     return typeof detail === "string" ? detail : JSON.stringify(detail);
   }
   return "The request failed. Check the API address and credentials.";
+}
+
+function languageSummary(languages: string[]): string {
+  const counts = new Map<string, number>();
+  for (const language of languages) counts.set(language, (counts.get(language) ?? 0) + 1);
+  return [...counts]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([language, count]) => `${language} (${count})`)
+    .join(" · ") || "Not detected";
 }
 
 function requestErrorMessage(error: unknown, fallback: string, apiBase: string): string {
@@ -130,10 +206,10 @@ function repositoryLabel(url: string, upload: File | null): string {
 }
 
 export default function App() {
-  const [apiBase, setApiBase] = useState("http://127.0.0.1:8000");
-  const [apiKey, setApiKey] = useState("");
-  const [provider, setProvider] = useState("");
-  const [providerKey, setProviderKey] = useState("");
+  const [apiBase, setApiBase] = useState(() => readConnectionSettings().apiBase);
+  const [apiKey, setApiKey] = useState(() => readConnectionSettings().apiKey);
+  const [provider, setProvider] = useState(() => readConnectionSettings().provider);
+  const [providerKey, setProviderKey] = useState(() => readConnectionSettings().providerKey);
   const [repoUrl, setRepoUrl] = useState("");
   const [repoLabel, setRepoLabel] = useState("");
   const [repo, setRepo] = useState<Ingest | null>(null);
@@ -156,6 +232,7 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const connectionSaved = readConnectionSettings().saved;
 
   const headers = () => {
     if (!apiKey.trim()) throw new Error("Enter your service API key to continue.");
@@ -168,11 +245,38 @@ export default function App() {
     return value;
   };
 
+  function saveConnection() {
+    const settings: ConnectionSettings = {
+      apiBase: apiBase.trim().replace(/\/$/, ""),
+      apiKey: apiKey.trim(),
+      provider,
+      providerKey: providerKey.trim(),
+    };
+    try {
+      window.sessionStorage.setItem(connectionStorageKey, JSON.stringify(settings));
+      setApiBase(settings.apiBase);
+      setApiKey(settings.apiKey);
+      setProviderKey(settings.providerKey);
+      setError("Connection settings saved for this tab.");
+    } catch {
+      setError("Could not save connection settings in this browser tab.");
+    }
+  }
+
+  function markConnectionChanged() {
+    try {
+      window.sessionStorage.removeItem(connectionStorageKey);
+    } catch {
+      // The current in-memory fields remain usable when storage is unavailable.
+    }
+    setError("");
+  }
+
   async function refreshSessions(requestHeaders: Record<string, string>) {
     const response = await fetch(`${apiBase.replace(/\/$/, "")}/v1/sessions`, {
       headers: requestHeaders,
     });
-    const payload: unknown = await response.json();
+    const payload = await readApiPayload(response);
     if (!response.ok) throw new Error(getErrorMessage(payload));
     setSessions((payload as { sessions: Session[] }).sessions);
   }
@@ -203,7 +307,7 @@ export default function App() {
         `${apiBase.replace(/\/$/, "")}/v1/sessions/${encodeURIComponent(session.id)}/messages`,
         { headers: headers() },
       );
-      const payload: unknown = await response.json();
+      const payload = await readApiPayload(response);
       if (!response.ok) throw new Error(getErrorMessage(payload));
       const loaded = payload as { messages: ChatEntry[] };
       setMessages(loaded.messages);
@@ -249,7 +353,7 @@ export default function App() {
         headers: requestHeaders,
         body,
       });
-      const payload: unknown = await response.json();
+      const payload = await readApiPayload(response);
       if (!response.ok) throw new Error(getErrorMessage(payload));
       const data = payload as Ingest;
       setRepo(data);
@@ -287,7 +391,7 @@ export default function App() {
         }),
       });
       if (!response.ok) {
-        const payload: unknown = await response.json();
+        const payload = await readApiPayload(response);
         throw new Error(getErrorMessage(payload));
       }
       if (!response.body) throw new Error("The API did not return a review stream.");
@@ -326,7 +430,9 @@ export default function App() {
               setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
               void refreshSessions(requestHeaders).catch(() => undefined);
             }
-            if (eventType === "error") throw new Error(String(payload.detail ?? "Review failed."));
+            if (eventType === "error") {
+              throw new Error(getErrorMessage({ detail: payload.detail ?? "Review failed." }));
+            }
           }
           boundary = buffer.indexOf("\n\n");
         }
@@ -368,13 +474,17 @@ export default function App() {
         <details className="connection-menu">
           <summary>API connection</summary>
           <div className="connection-panel">
-            <label>API address<input value={apiBase} onChange={(event) => setApiBase(event.target.value)} /></label>
-            <label>Service API key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} /></label>
+            <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); markConnectionChanged(); }} /></label>
+            <label>Service API key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
             <div className="provider-row">
-              <label>Provider<select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="">Server default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
-              <label>Optional provider key<input type="password" autoComplete="off" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} /></label>
+              <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
+              <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
             </div>
-            <p>Keys stay in this page session and are sent only to the API address above.</p>
+            <p>The service key authenticates with your backend. A provider key enables AI review when no provider key is set on the server.</p>
+            <div className="connection-save-row">
+              <button className="connection-save" type="button" onClick={saveConnection}>{connectionSaved ? "Saved" : "Save settings"}</button>
+              {connectionSaved && <span role="status">Saved for this tab</span>}
+            </div>
           </div>
         </details>
         <button className="theme-button" type="button" onClick={() => setDark((current) => !current)} aria-pressed={dark}>{dark ? "Light" : "Dark"}</button>
@@ -407,14 +517,14 @@ export default function App() {
         </form>
       </section>
 
-      {error && <div className="error-banner" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+      {error && <div className={`error-banner${error === "Connection settings saved for this tab." ? " success-banner" : ""}`} role={error === "Connection settings saved for this tab." ? "status" : "alert"}>{error}<button onClick={() => setError("")} aria-label="Dismiss message">×</button></div>}
 
       {(repo || sessionId) && <>
         {repo && <>
         <section className="repo-strip" aria-label="Repository summary">
           <div><span className="strip-label">REPOSITORY</span><strong>{repoLabel || repo.repo_id}</strong><code>{repo.commit_sha.slice(0, 12)}</code></div>
           <div><span className="strip-label">FILES</span><strong>{repo.file_count}</strong></div>
-          <div><span className="strip-label">LANGUAGES</span><strong>{repo.languages.join(" · ") || "Not detected"}</strong></div>
+          <div><span className="strip-label">LANGUAGES</span><strong>{languageSummary(repo.languages)}</strong></div>
           <div><span className="strip-label">SCAN</span><strong>{repo.cache_hit ? "Cached" : "Complete"}</strong></div>
         </section>
 

@@ -263,6 +263,20 @@ async def _stream_review(
                 "telemetry": _error_telemetry(started, repo, llm_calls_started),
             },
         )
+    except ValueError as error:
+        message = str(error)
+        if message not in {
+            "No LLM provider key is configured; set a server key or use BYOK headers",
+            "BYOK provider and key must be supplied together",
+        }:
+            message = "Review input could not be processed. Check the provider settings and try again."
+        yield _event(
+            "error",
+            {
+                "detail": message,
+                "telemetry": _error_telemetry(started, repo, llm_calls_started),
+            },
+        )
     except asyncio.CancelledError:
         task.cancel()
         with suppress(asyncio.CancelledError):
