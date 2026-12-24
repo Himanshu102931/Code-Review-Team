@@ -214,3 +214,18 @@ button { color: inherit; }
 .shell option { background: var(--bg-surface); }
 .shell[data-theme="dark"] :is(.primary-button, .send-button) { color: var(--bg-surface); }
 .shell :focus-visible { outline: 2px solid var(--accent-focus); outline-offset: 2px; }
+
+.connection-panel { max-height: 75dvh; overflow-y: auto; }
+.connection-panel label:has(input[type=checkbox]) { display: flex; align-items: center; }
+.connection-panel input[type=checkbox] { width: 16px; min-height: 16px; }
+.connection-save-row, .source-switch { flex-wrap: wrap; }
+.findings-panel details { overflow-wrap: anywhere; margin-block: 10px; }
+.findings-panel summary { cursor: pointer; }
+@media (max-width: 820px) {
+  .topbar { position: relative; }
+  .connection-menu { position: static; }
+  .connection-panel, .history-popover { top: 100%; right: 0; width: 100%; max-height: 65dvh; }
+  .topbar button, .connection-menu summary, .finding-filter, .source { min-height: 40px; }
+  .connection-panel > * { min-width: 0; }
+  .source-switch { overflow-wrap: anywhere; }
+}

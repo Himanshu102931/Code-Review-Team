@@ -50,7 +50,7 @@ test("dark controls, connection, pagination and question submission", async ({ p
   await box.press("Shift+Enter");
   await expect(box).toHaveValue("Explain\n");
   await box.press("Enter");
-  await expect(box).toHaveValue("Explain");
+  await expect(box).toHaveValue("Explain\n");
   expect(sent[0]).not.toHaveProperty("mode");
   await page.getByLabel("Review mode").selectOption("summary");
   await box.press("Enter");
@@ -78,4 +78,32 @@ test("credentials are opt-in, forgettable and origin-bound", async ({page}) => {
   await expect(key).toHaveValue("");
   await page.getByText("Check connection").click();
   await expect(page.getByText(/only on loopback/)).toBeVisible();
+});
+
+test("mobile connection panel and incomplete review recovery", async ({page}) => {
+  await page.setViewportSize({width: 360, height: 700});
+  await page.route("**/v1/repos/ingest", route => route.fulfill({json:{
+    repo_id:"abc", commit_sha:"fixture", file_count:1, languages:["python"],
+    static_findings:[], scanners_ran:[], scanners_skipped:["Example unavailable"], telemetry:null,
+  }}));
+  await page.route("**/v1/agent/ask", route => route.fulfill({
+    contentType:"text/event-stream", body:'event: step\r\ndata: {"name":"analysis_analysis"}\r\n\r\n'
+  }));
+  await page.goto("/");
+  await page.getByText("API connection").click();
+  const bounds = await page.locator(".connection-panel").boundingBox();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(360);
+  await page.getByLabel("Service API key").fill("synthetic");
+  await page.getByText("API connection").click();
+  await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+  await page.getByText("Analyze \u2192").click();
+  await page.getByText(/Skipped checks/).click();
+  await expect(page.getByText("Example unavailable")).toBeVisible();
+  const box = page.getByLabel("Ask about this repository");
+  await box.fill("Try again");
+  await page.getByRole("button",{name:"Send question"}).click();
+  await expect(page.getByRole("alert")).toContainText("before a result");
+  await expect(box).toHaveValue("Try again");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
 });

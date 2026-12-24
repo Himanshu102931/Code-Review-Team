@@ -1,5 +1,6 @@
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -547,16 +548,26 @@ def search_repo(repo: IngestedRepo, query: str) -> tuple[list[str], bool]:
         pattern,
         ".",
     ]
-    result = subprocess.run(
-        command,
-        cwd=repo.root,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if result.returncode not in {0, 1}:
-        raise RuntimeError(f"rg search failed: {result.stderr[-500:].strip()}")
     max_lines = get_settings().max_rg_lines
-    lines = result.stdout.splitlines()
-    return lines[:max_lines], len(lines) > max_lines
+    lines = []
+    try:
+        with subprocess.Popen(
+            command, cwd=repo.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace",
+        ) as process:
+            timer = threading.Timer(10, process.kill)
+            timer.start()
+            try:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    if len(lines) == max_lines:
+                        process.kill()
+                        return lines, True
+                    lines.append(line.rstrip("\r\n"))
+                if process.wait() not in {0, 1}:
+                    raise RuntimeError("ripgrep search failed or timed out")
+            finally:
+                timer.cancel()
+    except OSError as error:
+        raise RuntimeError("ripgrep is unavailable") from error
+    return lines, False

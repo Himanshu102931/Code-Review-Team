@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app import store
 from app.auth import AuthContext, authenticate
+from app.config import get_settings
 from app.db import connection
 from app.schemas import (
     ChatMessage,
@@ -86,13 +87,15 @@ def get_messages(
     session_id: str,
     auth: Annotated[AuthContext, Depends(authenticate)],
 ) -> SessionMessagesResponse:
-    _get_owned(session_id, auth.key_id)
+    session = _get_owned(session_id, auth.key_id)
     with connection() as conn:
         rows = conn.execute(
             "SELECT role, content, created_at FROM messages WHERE session_id = ? ORDER BY seq",
             (session_id,),
         ).fetchall()
+    manifest = get_settings().repo_cache_dir / str(session["repo_id"]) / "manifest.json"
     return SessionMessagesResponse(
+        source_available=manifest.is_file(),
         session_id=session_id,
         messages=[
             ChatMessage(role=row["role"], content=row["content"], created_at=row["created_at"])

@@ -3,13 +3,16 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 from urllib.parse import urlparse
 
 from app.config import get_settings
@@ -132,6 +135,8 @@ def _bounded_files(source_root: Path) -> list[tuple[Path, Path]]:
             if not resolved.is_relative_to(root):
                 raise ValueError(f"Repository path escapes its root: {relative.as_posix()}")
             size = resolved.stat().st_size
+            if size > settings.max_file_bytes:
+                raise ValueError("Source file exceeds the configured per-file limit")
             total_bytes += size
             if len(selected) >= settings.max_source_files:
                 raise ValueError(f"Repository exceeds {settings.max_source_files} source files")
@@ -141,33 +146,40 @@ def _bounded_files(source_root: Path) -> list[tuple[Path, Path]]:
     return selected
 
 
-def _evict_lru(except_path: Path) -> None:
-    cache_root = get_settings().repo_cache_dir.resolve()
+def _disk_bytes(directory: Path) -> int:
+    size = 0
+    for path in directory.rglob("*"):
+        try:
+            if not path.is_symlink() and path.is_file():
+                size += path.stat().st_size
+        except FileNotFoundError:
+            continue  # Git can rename files while a clone is being measured.
+    return size
+
+
+def reserve_cache(current: Path, incoming: int = 0) -> None:
+    """Count live and temporary entries, but evict only inactive complete repositories."""
+    settings = get_settings()
     with _ACTIVE_REPOS_LOCK:
-        active = set(_ACTIVE_REPOS)
-    entries = sorted(
-        (
-            (entry.stat().st_mtime, entry)
-            for entry in cache_root.iterdir()
-            if entry.is_dir()
-            and not entry.is_symlink()
-            and entry != except_path
-            and entry.name not in active
-        ),
-        key=lambda item: item[0],
-    )
-    total = sum(
-        path.stat().st_size
-        for _, directory in entries
-        for path in directory.rglob("*")
-        if path.is_file()
-    )
-    for _, directory in entries:
-        if total <= get_settings().cache_max_bytes:
-            break
-        size = sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
-        shutil.rmtree(directory)
-        total -= size
+        entries = sorted(settings.repo_cache_dir.iterdir(), key=lambda p: p.stat().st_mtime)
+        total = incoming
+        evictable = []
+        for path in entries:
+            if path.is_symlink():
+                continue
+            size = _disk_bytes(path) if path.is_dir() else path.stat().st_size
+            total += size
+            if (path != current and path.name not in _ACTIVE_REPOS
+                    and (path / "manifest.json").is_file() and not path.name.startswith(".")):
+                evictable.append((path, size))
+        excess = total - settings.cache_max_bytes
+        if excess > sum(size for _, size in evictable):
+            raise ValueError("Repository cache is full. Retry later or submit a smaller project.")
+        for path, size in evictable:
+            if excess <= 0:
+                break
+            shutil.rmtree(path)
+            excess -= size
 
 
 def _cache_source(
@@ -180,6 +192,7 @@ def _cache_source(
     destination = cache_root / repo_id
     manifest = destination / "manifest.json"
     if manifest.is_file():
+        reserve_cache(destination)
         data = json.loads(manifest.read_text(encoding="utf-8"))
         os.utime(destination, None)
         return IngestedRepo(
@@ -194,27 +207,21 @@ def _cache_source(
     files = _bounded_files(source_root)
     if not files:
         raise ValueError("Repository contains no supported source or documentation files")
+    relative_paths = [relative.as_posix() for _, relative in files]
+    manifest_text = json.dumps(
+        {"commit_sha": commit_sha, "files": relative_paths, "filters_applied": filters}
+    )
+    reserve_cache(destination, sum(p.stat().st_size for p, _ in files) + len(manifest_text))
     temporary = Path(tempfile.mkdtemp(prefix=".ingest-", dir=cache_root))
     source_dir = temporary / "source"
     source_dir.mkdir()
-    relative_paths: list[str] = []
     complete = False
     try:
         for source, relative in files:
             target = source_dir / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-            relative_paths.append(relative.as_posix())
-        (temporary / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "commit_sha": commit_sha,
-                    "files": relative_paths,
-                    "filters_applied": filters,
-                }
-            ),
-            encoding="utf-8",
-        )
+        (temporary / "manifest.json").write_text(manifest_text, encoding="utf-8")
         if (destination / "manifest.json").is_file():
             data = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
             os.utime(destination, None)
@@ -236,7 +243,6 @@ def _cache_source(
         if not complete:
             shutil.rmtree(temporary, ignore_errors=True)
     os.utime(destination, None)
-    _evict_lru(destination)
     return IngestedRepo(
         repo_id,
         commit_sha,
@@ -247,18 +253,20 @@ def _cache_source(
     )
 
 
-def ingest_zip(data: bytes, filename: str | None = None) -> IngestedRepo:
+def ingest_zip(data: bytes | BinaryIO, filename: str | None = None) -> IngestedRepo:
     settings = get_settings()
     max_bytes = settings.max_zip_mb * 1024 * 1024
-    if len(data) > max_bytes:
+    stream = io.BytesIO(data) if isinstance(data, bytes) else data
+    if stream.seek(0, os.SEEK_END) > max_bytes:
         raise ValueError(f"ZIP upload exceeds {settings.max_zip_mb} MB")
-    digest = hashlib.sha256(data).hexdigest()
+    stream.seek(0)
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with tempfile.TemporaryDirectory(prefix="review-zip-") as temporary_dir:
         source_root = Path(temporary_dir).resolve()
         source_count = 0
         source_bytes = 0
         try:
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            with zipfile.ZipFile(stream) as archive:
                 members = archive.infolist()
                 if len(members) > settings.max_source_files * 4:
                     raise ValueError("ZIP contains too many entries")
@@ -292,8 +300,8 @@ def ingest_zip(data: bytes, filename: str | None = None) -> IngestedRepo:
                         )
                     if source_bytes > settings.max_repo_bytes:
                         raise ValueError("Repository exceeds the configured source byte limit")
-                    if member.file_size > settings.max_repo_bytes:
-                        raise ValueError("ZIP member exceeds the configured source byte limit")
+                    if member.file_size > settings.max_file_bytes:
+                        raise ValueError("ZIP member exceeds the configured per-file limit")
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(member) as source, target.open("wb") as destination:
                         written = 0
@@ -333,15 +341,32 @@ def ingest_git_url(url: str) -> IngestedRepo:
     settings.repo_cache_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="review-clone-") as temporary_dir:
         clone_root = Path(temporary_dir) / "repo"
-        result = subprocess.run(
-            ["git", "clone", "--depth", "1", "--", url, str(clone_root)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        if result.returncode:
-            raise ValueError("Git clone failed. Check the public GitHub URL and retry.")
+        command = ["git", "clone", "--depth", "1", "--single-branch", "--no-tags",
+                   "--", url, str(clone_root)]
+        deadline = time.monotonic() + 120
+        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=os.name == "posix",
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}) as process:
+            try:
+                while process.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, 120)
+                    if _disk_bytes(clone_root) > settings.max_clone_bytes:
+                        raise ValueError("Clone exceeds the temporary disk limit")
+                    time.sleep(0.25)
+            finally:
+                if process.poll() is None:
+                    if os.name == "posix":
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        process.kill()
+            if process.returncode:
+                raise ValueError("Git clone failed. Check the public GitHub URL and retry.")
+        if _disk_bytes(clone_root) > settings.max_clone_bytes:
+            raise ValueError("Clone exceeds the temporary disk limit")
         commit_sha = subprocess.run(
             ["git", "-C", str(clone_root), "rev-parse", "HEAD"],
             capture_output=True,

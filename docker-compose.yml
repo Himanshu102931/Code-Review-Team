@@ -1,11 +1,15 @@
 services:
   api:
     build: ./backend
+    mem_limit: 600m
+    environment:
+      MAX_REPO_BYTES: 33554432
     env_file: ./backend/.env
     volumes: ["data:/app/.data", "cache:/app/.cache"]
     restart: unless-stopped
   web:
     build: ./web
+    mem_limit: 96m
     environment:
       DOMAIN: ${DOMAIN}
     ports: ["80:80", "443:443"]

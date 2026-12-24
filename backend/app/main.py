@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import subprocess
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
@@ -16,7 +17,8 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
 )
 from sse_starlette import EventSourceResponse
-from starlette.background import BackgroundTask
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app import store
 from app.agents.models import resolve_model_plan
@@ -46,7 +48,32 @@ app = FastAPI(
         "per API key; key management is CLI-only (scripts/create_api_key.py)."
     ),
 )
+class WorkLimit:
+    """One VM worker. Hold capacity before multipart parsing through the last SSE byte."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+        self.slot = threading.Lock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if (scope["type"] != "http" or scope["method"] != "POST" or
+                scope["path"].rstrip("/") not in {"/v1/repos/ingest", "/v1/agent/ask"}):
+            return await self.app(scope, receive, send)
+        if not self.slot.acquire(blocking=False):
+            response = JSONResponse({"detail": "Review server busy. Retry in 5 seconds."},
+                                    status_code=503, headers={"Retry-After": "5"})
+            return await response(scope, receive, send)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            retained = scope.get("state", {}).pop("retained_repo", None)
+            if retained:
+                release_repo(retained)
+            self.slot.release()
+
+
 settings = get_settings()
+app.add_middleware(WorkLimit)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],
@@ -91,20 +118,17 @@ async def ingest_repository(
     auth: Annotated[AuthContext, Depends(authenticate)],
     file: Annotated[UploadFile | None, File()] = None,
     url: Annotated[str | None, Form()] = None,
+    rescan: Annotated[bool, Form()] = False,
 ) -> RepoIngestResponse:
     started = time.perf_counter()
     if (file is None) == (url is None):
         raise HTTPException(status_code=422, detail="Provide exactly one of file or url")
     try:
         if file is not None:
-            maximum = get_settings().max_zip_mb * 1024 * 1024
             try:
-                data = await file.read(maximum + 1)
+                repo = await asyncio.to_thread(ingest_zip, file.file, file.filename)
             finally:
                 await file.close()
-            if len(data) > maximum:
-                raise ValueError(f"ZIP upload exceeds {get_settings().max_zip_mb} MB")
-            repo = await asyncio.to_thread(ingest_zip, data, file.filename)
         else:
             repo = await asyncio.to_thread(ingest_git_url, url or "")
     except ValueError as error:
@@ -118,6 +142,8 @@ async def ingest_repository(
         ) from error
     # Content deduplication may share a repo id across users; ownership is per key.
     store.record_repo_owner(repo.repo_id, auth.key_id)
+    if rescan:
+        (repo.root.parent / "static_report.json").unlink(missing_ok=True)
     report = await asyncio.to_thread(run_static_checks, repo)
     languages = sorted(
         language
@@ -204,7 +230,7 @@ async def _stream_review(
     history: list[HistoryEntry],
     timeout_seconds: float,
 ) -> AsyncIterator[dict[str, str]]:
-    """Yield SSE event dicts for one review; always releases the retained repo."""
+    """Yield SSE events. WorkLimit owns the repository until the response closes."""
     events: asyncio.Queue[tuple[str, dict[str, object]]] = asyncio.Queue()
     llm_calls_started = 0
 
@@ -227,7 +253,7 @@ async def _stream_review(
             )
         )
     )
-    first_token_ms: int | None = None
+    first_chunk_ms: int | None = None
     try:
         yield _event("step", {"name": "accepted"})
         async with asyncio.timeout(timeout_seconds):
@@ -249,12 +275,12 @@ async def _stream_review(
         for offset in range(0, len(answer), 64):
             if await is_disconnected():
                 return
-            if first_token_ms is None:
-                first_token_ms = int((time.perf_counter() - started) * 1000)
+            if first_chunk_ms is None:
+                first_chunk_ms = int((time.perf_counter() - started) * 1000)
             yield _event("token", {"text": answer[offset : offset + 64]})
         telemetry = result.telemetry.model_copy(
             update={
-                "ttft_ms": first_token_ms,
+                "ttft_ms": first_chunk_ms,
                 "latency_ms": int((time.perf_counter() - started) * 1000),
             }
         )
@@ -350,7 +376,6 @@ async def _stream_review(
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-        release_repo(repo.repo_id)
 
 
 @app.post("/v1/agent/ask")
@@ -380,14 +405,17 @@ async def ask_agent(
     try:
         repo = get_repo(repo_id)
     except FileNotFoundError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
+        raise HTTPException(
+            status_code=404,
+            detail="Source expired. Analyze the same URL or upload the ZIP again, then reopen the session.",
+        ) from error
     history = store.get_history(body.session_id, auth.key_id) if body.session_id else []
     retain_repo(repo.repo_id)
+    request.state.retained_repo = repo.repo_id
     try:
         plan = resolve_model_plan(auth, "router")
         await plan.close()
     except ValueError as error:
-        release_repo(repo.repo_id)
         raise HTTPException(
             status_code=503,
             detail={
@@ -409,5 +437,4 @@ async def ask_agent(
         ping=15,
         send_timeout=30,
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        background=BackgroundTask(release_repo, repo.repo_id),
     )

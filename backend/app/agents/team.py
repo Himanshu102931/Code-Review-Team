@@ -264,7 +264,11 @@ def _analysis_context(
         selected = report.findings
     selected = _relevant_findings(selected, query, repo, report)
 
-    search_lines, truncated = search_repo(repo, query)
+    try:
+        search_lines, truncated = search_repo(repo, query)
+    except RuntimeError as error:
+        report.scanners_skipped.append(str(error))
+        search_lines, truncated = [], False
     safe_lines = _redact_rg_lines(search_lines, report, repo)
     pieces = [f"Static findings:\n{finding.model_dump_json()}" for finding in selected[:40]]
     if safe_lines:
@@ -357,7 +361,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
     if input_data.request.mode is not None:
         # An explicit mode skips the router: one focused specialist call.
         mode = input_data.request.mode
-        calls, tokens_in, tokens_out = 0, None, None
+        calls, tokens_in, tokens_out = 0, 0, 0
     else:
         mode, _router_plan, router_result = await classify_request(
             query, input_data.auth, input_data.emit

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -14,7 +16,7 @@ from pydantic import ValidationError
 
 from app.config import get_settings
 from app.repo.indexer import RepoIndex, index_repo
-from app.repo.loader import IngestedRepo
+from app.repo.loader import IngestedRepo, reserve_cache
 from app.schemas import Finding, Severity
 
 SECRET_ASSIGNMENT = re.compile(
@@ -544,6 +546,35 @@ def _derive_secrets(repo: IngestedRepo, secret_lines: dict[str, set[int]]) -> se
     return {value for value in secrets if len(value.strip()) >= 4}
 
 
+def _fingerprint() -> str:
+    settings = get_settings()
+    profile = {
+        "revision": 4,
+        "limit": settings.max_static_findings,
+        "tools": scanner_availability(),
+        "oxlint": settings.oxlint_version,
+    }
+    for package in ("ruff", "radon", "bandit", "tree-sitter", "tree-sitter-language-pack",
+                    "tree-sitter-python", "tree-sitter-typescript", "tree-sitter-javascript"):
+        try:
+            profile[package] = version(package)
+        except PackageNotFoundError:
+            profile[package] = None
+    for tool in ("gitleaks", "ruff", "oxlint", "semgrep"):
+        path = shutil.which(tool)
+        if path:
+            profile[tool + "_binary"] = (path, Path(path).stat().st_mtime_ns)
+    if settings.semgrep_rules and settings.semgrep_rules.is_file():
+        profile["rules"] = hashlib.sha256(settings.semgrep_rules.read_bytes()).hexdigest()
+    try:
+        from tree_sitter_language_pack import Pack
+
+        profile["grammars"] = sorted(Pack.new().downloaded_languages())
+    except Exception:
+        profile["grammars"] = None
+    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+
+
 def _read_cached_report(
     repo: IngestedRepo, path: Path
 ) -> tuple[StaticReport | None, str | None]:
@@ -551,7 +582,7 @@ def _read_cached_report(
         return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("version") != 3:
+        if data.get("fingerprint") != _fingerprint():
             return None, None
         secret_lines = {
             relative: set(lines) for relative, lines in data.get("secret_lines", {}).items()
@@ -613,9 +644,9 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
     secret_skipped: list[str] = []
     _gitleaks(repo, secret_findings, redactor, secret_ran, secret_skipped)
 
-    # Remaining deterministic scanners and the Tree-sitter index run in parallel;
+    # Remaining deterministic scanners and the Tree-sitter index run sequentially;
     # results are recombined in a fixed order so reports stay deterministic.
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool:
         python_future = pool.submit(_run_group, _python_tools, repo, redactor)
         js_future = pool.submit(_run_group, _javascript_tool, repo, redactor)
         semgrep_future = pool.submit(_run_group, _semgrep_tool, repo, redactor)
@@ -656,7 +687,7 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
     report = StaticReport(findings, ran, skipped, redactor, index.symbols)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_data = {
-        "version": 3,
+        "fingerprint": _fingerprint(),
         "findings": [finding.model_dump(mode="json") for finding in findings],
         "scanners_ran": ran,
         "scanners_skipped": skipped,
@@ -665,6 +696,12 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
             relative: sorted(lines) for relative, lines in redactor.secret_lines.items()
         },
     }
+    serialized = json.dumps(cache_data)
+    try:
+        reserve_cache(cache_path.parent, len(serialized))
+    except ValueError:
+        skipped.append("Cache full: report was not saved")
+        return report
     with tempfile.NamedTemporaryFile(
         mode="w",
         encoding="utf-8",
@@ -673,7 +710,7 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
         dir=cache_path.parent,
         delete=False,
     ) as output:
-        output.write(json.dumps(cache_data))
+        output.write(serialized)
         temporary = Path(output.name)
     try:
         os.replace(temporary, cache_path)

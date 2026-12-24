@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     max_zip_mb: int = Field(default=50, ge=1, le=50)
     max_source_files: int = Field(default=2000, ge=1, le=2000)
     max_repo_bytes: int = Field(default=100 * 1024 * 1024, ge=1024)
+    max_file_bytes: int = Field(default=2 * 1024 * 1024, ge=1)
+    max_clone_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
     max_static_findings: int = Field(default=500, ge=1, le=2000)
     max_rg_lines: int = Field(default=500, ge=1, le=5000)
     cache_max_bytes: int = Field(default=1024 * 1024 * 1024, ge=1)

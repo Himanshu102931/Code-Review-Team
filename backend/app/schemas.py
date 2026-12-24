@@ -47,6 +47,7 @@ class Finding(StrictModel):
 
 class Telemetry(StrictModel):
     latency_ms: int = Field(ge=0)
+    # Legacy wire name: time to first response chunk after structured generation.
     ttft_ms: int | None = Field(default=None, ge=0)
     llm_calls: int = Field(ge=0)
     cache_hit: bool
@@ -118,5 +119,6 @@ class ChatMessage(StrictModel):
 
 
 class SessionMessagesResponse(StrictModel):
+    source_available: bool = True
     session_id: str
     messages: list[ChatMessage]
