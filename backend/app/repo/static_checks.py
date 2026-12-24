@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
@@ -218,8 +217,10 @@ def _gitleaks(
                     "--source",
                     str(repo.root),
                     "--no-git",
-                    "--config", str(config),
-                    "--gitleaks-ignore-path", str(ignore),
+                    "--config",
+                    str(config),
+                    "--gitleaks-ignore-path",
+                    str(ignore),
                     "--ignore-gitleaks-allow",
                     "--report-format",
                     "json",
@@ -280,8 +281,11 @@ def _gitleaks(
             line_end=line_end,
             severity=Severity.MEDIUM if generic else Severity.CRITICAL,
             category="secret",
-            explanation=(f"Secret candidate ({rule}). Verify whether this is a real credential."
-                         if generic else f"Potential secret detected by gitleaks ({rule})."),
+            explanation=(
+                f"Secret candidate ({rule}). Verify whether this is a real credential."
+                if generic
+                else f"Potential secret detected by gitleaks ({rule})."
+            ),
         )
         if finding is not None:
             findings.append(finding)
@@ -289,7 +293,8 @@ def _gitleaks(
 
 def _test_file(path: str) -> bool:
     path = path.replace("\\", "/").lower()
-    return bool(re.search(r"(^|/)(tests?|__tests__)/|(^|/)test_|_test\\.py$|\\.(test|spec)\\.", path))
+    pattern = r"(^|/)(tests?|__tests__)/|(^|/)test_|_test\.py$|\.(test|spec)\."
+    return bool(re.search(pattern, path))
 
 
 def _python_tools(
@@ -304,10 +309,8 @@ def _python_tools(
         return
 
     ruff_executable = shutil.which("ruff")
-    if ruff_executable:
-        ruff_command = [ruff_executable, "check", "--isolated", "--no-cache", "--output-format", "json", "."]
-    else:
-        ruff_command = [sys.executable, "-m", "ruff", "check", "--isolated", "--no-cache", "--output-format", "json", "."]
+    ruff_command = [ruff_executable] if ruff_executable else [sys.executable, "-m", "ruff"]
+    ruff_command.extend(["check", "--isolated", "--no-cache", "--output-format", "json", "."])
     ruff, issue = _run_json("ruff", ruff_command, repo.root, {0, 1})
     if issue:
         skipped.append(issue)
@@ -330,7 +333,19 @@ def _python_tools(
 
     bandit, issue = _run_json(
         "bandit",
-        [sys.executable, "-m", "bandit", "--ignore-nosec", "--ini", os.devnull, "-r", ".", "-f", "json", "-q"],
+        [
+            sys.executable,
+            "-m",
+            "bandit",
+            "--ignore-nosec",
+            "--ini",
+            os.devnull,
+            "-r",
+            ".",
+            "-f",
+            "json",
+            "-q",
+        ],
         repo.root,
         {0, 1},
     )
@@ -484,7 +499,16 @@ def _semgrep_tool(
         return
     output, issue = _run_json(
         "semgrep",
-        ["semgrep", "scan", "--json", "--quiet", "--config", str(rules.resolve()), "--metrics=off", "."],
+        [
+            "semgrep",
+            "scan",
+            "--json",
+            "--quiet",
+            "--config",
+            str(rules.resolve()),
+            "--metrics=off",
+            ".",
+        ],
         repo.root,
         {0, 1},
         timeout=60,
@@ -554,8 +578,16 @@ def _fingerprint() -> str:
         "tools": scanner_availability(),
         "oxlint": settings.oxlint_version,
     }
-    for package in ("ruff", "radon", "bandit", "tree-sitter", "tree-sitter-language-pack",
-                    "tree-sitter-python", "tree-sitter-typescript", "tree-sitter-javascript"):
+    for package in (
+        "ruff",
+        "radon",
+        "bandit",
+        "tree-sitter",
+        "tree-sitter-language-pack",
+        "tree-sitter-python",
+        "tree-sitter-typescript",
+        "tree-sitter-javascript",
+    ):
         try:
             profile[package] = version(package)
         except PackageNotFoundError:
@@ -575,14 +607,12 @@ def _fingerprint() -> str:
     return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
 
 
-def _read_cached_report(
-    repo: IngestedRepo, path: Path
-) -> tuple[StaticReport | None, str | None]:
+def _read_cached_report(repo: IngestedRepo, path: Path) -> tuple[StaticReport | None, str | None]:
     if not path.is_file():
         return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("fingerprint") != _fingerprint():
+        if not isinstance(data, dict) or data.get("fingerprint") != _fingerprint():
             return None, None
         secret_lines = {
             relative: set(lines) for relative, lines in data.get("secret_lines", {}).items()
@@ -644,24 +674,23 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
     secret_skipped: list[str] = []
     _gitleaks(repo, secret_findings, redactor, secret_ran, secret_skipped)
 
-    # Remaining deterministic scanners and the Tree-sitter index run sequentially;
-    # results are recombined in a fixed order so reports stay deterministic.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        python_future = pool.submit(_run_group, _python_tools, repo, redactor)
-        js_future = pool.submit(_run_group, _javascript_tool, repo, redactor)
-        semgrep_future = pool.submit(_run_group, _semgrep_tool, repo, redactor)
-        index_future = pool.submit(index_repo, repo)
-        groups = [python_future.result(), js_future.result(), semgrep_future.result()]
-        try:
-            index = index_future.result()
-        except Exception as error:  # a broken native parser must not abort repository ingestion
-            index = RepoIndex([], [f"tree-sitter: index failed ({type(error).__name__})"], {})
+    # Stay within one worker's memory budget and keep scanner order deterministic.
+    groups = [
+        _run_group(tool, repo, redactor)
+        for tool in (_python_tools, _javascript_tool, _semgrep_tool)
+    ]
+    try:
+        index = index_repo(repo)
+    except Exception as error:
+        index = RepoIndex([], [f"tree-sitter: index failed ({type(error).__name__})"], {})
 
     findings = secret_findings + [finding for group in groups for finding in group[0]]
     ran = secret_ran + [name for group in groups for name in group[1]]
     skipped = secret_skipped + [reason for group in groups for reason in group[2]]
 
     findings.extend(index.findings)
+    if cache_issue:
+        skipped.append(cache_issue)
     skipped.extend(index.skipped)
     if index.parsed:
         ran.append("tree-sitter")

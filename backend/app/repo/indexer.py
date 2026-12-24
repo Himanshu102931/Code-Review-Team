@@ -46,20 +46,6 @@ LANGUAGES = {
     ".yml": "yaml",
 }
 
-# The eight required languages. JavaScript and TypeScript are detected separately
-# (tsx is its own grammar) but share the same analysis infrastructure.
-REQUIRED_LANGUAGES = {
-    "python",
-    "javascript",
-    "typescript",
-    "tsx",
-    "java",
-    "c",
-    "cpp",
-    "go",
-    "rust",
-}
-
 # Loop node types across the required grammars (verified against upstream node-types.json):
 #   python: for_statement/while_statement | js/ts: for_statement/for_in_statement/while_statement
 #   java: for_statement/enhanced_for_statement/while_statement/do_statement
@@ -303,9 +289,10 @@ def _loop_bound(node, source: bytes) -> str:
 
 
 def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
-    nodes = list(_walk(root))
     findings: list[Finding] = []
-    for node in nodes:
+    for node in _walk(root):
+        if len(findings) >= get_settings().max_static_findings:
+            break
         if node.type in LOOP_TYPES:
             enclosing = _enclosing_loops(node)
             if enclosing:
@@ -370,8 +357,7 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         big_o_time="Estimated O(n) calls, plus I/O latency per iteration",
                         big_o_space="O(1) auxiliary",
                         what="Repeated database or network work.",
-                        how="Batch the operation or move it outside the loop when semantics "
-                        "allow.",
+                        how="Batch the operation or move it outside the loop when semantics allow.",
                         confidence="high",
                         assumptions="Assumes each call performs real I/O; the per-call latency "
                         "is not statically known. Estimate, not a proven bound.",
@@ -415,7 +401,9 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                     )
                 )
 
-    for function in (node for node in nodes if node.type in FUNCTION_TYPES):
+    for function in (node for node in _walk(root) if node.type in FUNCTION_TYPES):
+        if len(findings) >= get_settings().max_static_findings:
+            break
         name_node = function.child_by_field_name("name")
         if name_node is None:
             continue
@@ -434,8 +422,7 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         big_o_space="O(recursion depth)",
                         what=f"Recursive invocation of `{function_name}`.",
                         how=(
-                            "Prove a strict decreasing measure and bounded depth, or use "
-                            "iteration."
+                            "Prove a strict decreasing measure and bounded depth, or use iteration."
                         ),
                         confidence="medium",
                         assumptions="The recurrence (branching factor and decreasing measure) "
@@ -552,8 +539,13 @@ def search_repo(repo: IngestedRepo, query: str) -> tuple[list[str], bool]:
     lines = []
     try:
         with subprocess.Popen(
-            command, cwd=repo.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
+            command,
+            cwd=repo.root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         ) as process:
             timer = threading.Timer(10, process.kill)
             timer.start()

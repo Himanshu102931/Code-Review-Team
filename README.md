@@ -64,3 +64,30 @@ read-only source mount, no provider credentials, no network or Docker socket,
 a bounded scratch volume and CPU, memory, process and time limits. Validate the
 returned report before handing masked excerpts to the API. The current subprocesses
 still share the API container, so use a trusted audience until this is in place.
+
+### Verifying a release on a small VM
+
+1. Build on a larger runner. Keep one Uvicorn process per SQLite database and
+   cache. Compose limits the API to 600 MiB and Caddy to 96 MiB. Start with a
+   32 MiB source budget and 2 MiB per file. A busy worker returns 503 with
+   Retry-After. Git clone disk use is sampled, so also set a host disk quota.
+2. Check `docker compose ps`, `/v1/health` and `/v1/ready`. Caddy health
+   checks the local admin endpoint. Readiness covers storage and reports
+   scanner and server-key availability. Neither check contacts an AI provider.
+3. Verify the public HTTPS certificate, homepage and `/v1/ready` through the
+   same hostname. Use Check connection with a separate revocable test key.
+   Submit a small synthetic ZIP containing a Python function. Confirm that
+   Gitleaks and tree-sitter ran. Use Run checks again to bypass a cached report.
+4. With permission to spend provider quota, ask what the function returns.
+   Verify the answer against the fixture and reopen the saved session. The
+   legacy telemetry field ttft_ms measures time to the first response chunk
+   after validation. It does not measure the provider's first generated token.
+5. Record peak memory and disk use during a representative review with
+   `docker stats` and `df -h`. Configure Azure cost alerts and monitor restarts.
+   The 1 GB VM still needs load testing. The smoke workflow exercises HTTP with
+   an isolated database and no paid model call. It cannot validate Azure TLS.
+
+For the local regression suite, run `uv run pytest` in backend. On Windows
+where Application Control blocks the launcher, use `uv run python -m pytest`.
+In web, run `npm ci`, `npm run build` and `npm test`. Tests use Edge on
+Windows or an installed Playwright Chromium browser on Linux.

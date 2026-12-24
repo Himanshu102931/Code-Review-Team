@@ -2,6 +2,16 @@ services:
   api:
     build: ./backend
     mem_limit: 600m
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/v1/ready', timeout=4).close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     environment:
       MAX_REPO_BYTES: 33554432
     env_file: ./backend/.env
@@ -10,6 +20,11 @@ services:
   web:
     build: ./web
     mem_limit: 96m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:2019/config/apps/http/servers/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     environment:
       DOMAIN: ${DOMAIN}
     ports: ["80:80", "443:443"]

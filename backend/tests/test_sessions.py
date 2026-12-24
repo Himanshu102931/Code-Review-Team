@@ -3,15 +3,23 @@
 import time
 
 import pytest
+from conftest import build_zip, mini_zip, parse_sse
 from fastapi.testclient import TestClient
 
 from app import store
 from app.auth import issue_key
 from app.config import get_settings
-
-from conftest import build_zip, mini_zip, parse_sse
+from app.db import connection
 
 pytestmark = pytest.mark.usefixtures("isolated_settings")
+
+
+def _message_count(session_id: str) -> int:
+    with connection() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()[0]
 
 
 def _headers(raw_key: str) -> dict[str, str]:
@@ -66,7 +74,10 @@ def test_session_crud_and_listing() -> None:
 
         deleted = client.delete(f"/v1/sessions/{session['id']}", headers=_headers(raw_key))
         assert deleted.status_code == 204
-        assert client.get(f"/v1/sessions/{session['id']}", headers=_headers(raw_key)).status_code == 404
+        assert (
+            client.get(f"/v1/sessions/{session['id']}", headers=_headers(raw_key)).status_code
+            == 404
+        )
         assert (
             client.delete(f"/v1/sessions/{session['id']}", headers=_headers(raw_key)).status_code
             == 404
@@ -87,7 +98,9 @@ def test_cross_key_isolation_for_repositories_and_sessions() -> None:
         ).json()
 
         # B cannot read, list, delete or message A's session
-        assert client.get(f"/v1/sessions/{session['id']}", headers=_headers(key_b)).status_code == 404
+        assert (
+            client.get(f"/v1/sessions/{session['id']}", headers=_headers(key_b)).status_code == 404
+        )
         assert client.get("/v1/sessions", headers=_headers(key_b)).json() == {"sessions": []}
         assert (
             client.delete(f"/v1/sessions/{session['id']}", headers=_headers(key_b)).status_code
@@ -129,9 +142,7 @@ def test_ask_requires_repo_or_session() -> None:
 
     _, raw_key = issue_key("bad-ask")
     with TestClient(app) as client:
-        response = client.post(
-            "/v1/agent/ask", headers=_headers(raw_key), json={"query": "hello"}
-        )
+        response = client.post("/v1/agent/ask", headers=_headers(raw_key), json={"query": "hello"})
         assert response.status_code == 422
 
 
@@ -225,9 +236,7 @@ def test_session_creation_limit_returns_409(monkeypatch: pytest.MonkeyPatch) -> 
                 ).status_code
                 == 201
             )
-        blocked = client.post(
-            "/v1/sessions", headers=_headers(raw_key), json={"repo_id": repo_id}
-        )
+        blocked = client.post("/v1/sessions", headers=_headers(raw_key), json={"repo_id": repo_id})
         assert blocked.status_code == 409
 
 
@@ -242,7 +251,7 @@ def test_message_limit_trims_oldest(monkeypatch: pytest.MonkeyPatch) -> None:
     session_id = store.create_session(key_id, repo_id)
     for index in range(3):
         store.append_exchange(session_id, key_id, f"user-{index}", f"bot-{index}")
-    assert store.message_count(session_id) == 4
+    assert _message_count(session_id) == 4
     with store.connection() as conn:
         rows = conn.execute(
             "SELECT role, content FROM messages WHERE session_id = ? ORDER BY seq",
@@ -267,7 +276,7 @@ def test_retention_purges_stale_sessions() -> None:
     with store.connection(immediate=True) as conn:
         conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (cutoff, session_id))
     assert store.list_sessions(key_id) == []
-    assert store.message_count(session_id) == 0  # messages cascade on delete
+    assert _message_count(session_id) == 0  # messages cascade on delete
 
 
 def test_history_is_bounded_by_count_and_characters(

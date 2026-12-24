@@ -169,8 +169,12 @@ def reserve_cache(current: Path, incoming: int = 0) -> None:
                 continue
             size = _disk_bytes(path) if path.is_dir() else path.stat().st_size
             total += size
-            if (path != current and path.name not in _ACTIVE_REPOS
-                    and (path / "manifest.json").is_file() and not path.name.startswith(".")):
+            if (
+                path != current
+                and path.name not in _ACTIVE_REPOS
+                and (path / "manifest.json").is_file()
+                and not path.name.startswith(".")
+            ):
                 evictable.append((path, size))
         excess = total - settings.cache_max_bytes
         if excess > sum(size for _, size in evictable):
@@ -341,12 +345,25 @@ def ingest_git_url(url: str) -> IngestedRepo:
     settings.repo_cache_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="review-clone-") as temporary_dir:
         clone_root = Path(temporary_dir) / "repo"
-        command = ["git", "clone", "--depth", "1", "--single-branch", "--no-tags",
-                   "--", url, str(clone_root)]
+        command = [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "--single-branch",
+            "--no-tags",
+            "--",
+            url,
+            str(clone_root),
+        ]
         deadline = time.monotonic() + 120
-        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              start_new_session=os.name == "posix",
-                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}) as process:
+        with subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        ) as process:
             try:
                 while process.poll() is None:
                     if time.monotonic() >= deadline:

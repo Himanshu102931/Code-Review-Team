@@ -176,6 +176,7 @@ def test_api_health_auth_and_ingest_smoke(isolated_settings: None) -> None:
         error = no_provider.json()["detail"]
         assert error["telemetry"]["llm_calls"] == 0
 
+
 def test_test_assert_filter_and_tsx(isolated_settings, monkeypatch):
     from app.repo import static_checks
 
@@ -186,11 +187,21 @@ def test_test_assert_filter_and_tsx(isolated_settings, monkeypatch):
         archive.writestr("App.tsx", "<span>INDEX &amp; SCAN</span>")
     repo = ingest_zip(data.getvalue())
     assert index_repo(repo).parsed == 3
-    results = [{"filename": name, "test_id": rule} for name, rule in
-               [("tests/demo.py", "B101"), ("main.py", "B101"), ("tests/demo.py", "B102")]]
-    monkeypatch.setattr(static_checks, "_run_json",
-                        lambda name, *args, **kw: ({"results": results}, None)
-                        if name == "bandit" else (None, "mock"))
+    results = [
+        {"filename": name, "test_id": rule}
+        for name, rule in [
+            ("tests/demo.py", "B101"),
+            ("main.py", "B101"),
+            ("tests/demo.py", "B102"),
+        ]
+    ]
+    monkeypatch.setattr(
+        static_checks,
+        "_run_json",
+        lambda name, *args, **kw: (
+            ({"results": results}, None) if name == "bandit" else (None, "mock")
+        ),
+    )
     findings = []
     static_checks._python_tools(repo, findings, SecretRedactor(), [], [])
     assert [f.file for f in findings] == ["main.py", "tests/demo.py"]
@@ -212,8 +223,18 @@ def test_mask_multiline_and_generic_candidate(isolated_settings, monkeypatch):
 
     def scan(command, **kwargs):
         report = Path(command[command.index("--report-path") + 1])
-        report.write_text(json.dumps([{"File": "buggy.py", "StartLine": 1,
-                                       "RuleID": "generic-api-key", "Secret": "example"}]))
+        report.write_text(
+            json.dumps(
+                [
+                    {
+                        "File": "buggy.py",
+                        "StartLine": 1,
+                        "RuleID": "generic-api-key",
+                        "Secret": "example",
+                    }
+                ]
+            )
+        )
         return subprocess.CompletedProcess(command, 1)
 
     monkeypatch.setattr(static_checks.shutil, "which", lambda cmd: cmd)
@@ -233,8 +254,10 @@ async def test_review_requires_secret_scan(monkeypatch):
     async def emit(*args):
         pass
 
-    monkeypatch.setattr("app.agents.team.run_static_checks",
-                        lambda repo: StaticReport([], [], ["gitleaks"], SecretRedactor()))
+    monkeypatch.setattr(
+        "app.agents.team.run_static_checks",
+        lambda repo: StaticReport([], [], ["gitleaks"], SecretRedactor()),
+    )
     with pytest.raises(ValueError, match="Gitleaks"):
         await _review(SimpleNamespace(repo=None, emit=emit))
 
@@ -245,8 +268,30 @@ def test_cors_preflight(isolated_settings):
     origin = get_settings().cors_origins.split(",")[0].strip()
     with TestClient(app) as client:
         for value, allowed in [(origin, True), ("https://unlisted.invalid", False)]:
-            response = client.options("/v1/sessions", headers={
-                "Origin": value, "Access-Control-Request-Method": "GET",
-                "Access-Control-Request-Headers": "X-API-Key",
-            })
+            response = client.options(
+                "/v1/sessions",
+                headers={
+                    "Origin": value,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "X-API-Key",
+                },
+            )
             assert ("access-control-allow-origin" in response.headers) is allowed
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "demo_test.py",
+        "test_demo.py",
+        "unit/tests/a.py",
+        "web/client.spec.ts",
+        "demo.test.js",
+        r"pkg\tests\demo.py",
+    ],
+)
+def test_test_paths(path):
+    from app.repo.static_checks import _test_file
+
+    assert _test_file(path)
+    assert not _test_file("src/contest.py")

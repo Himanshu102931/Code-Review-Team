@@ -1,4 +1,3 @@
-import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -65,24 +64,29 @@ def _ask(client, raw_key: str, payload: dict) -> list[tuple[str, dict]]:
         return parse_sse(response.iter_lines())
 
 
-def test_mocked_503_primary_has_successful_fallback_candidate() -> None:
+@pytest.mark.parametrize("second_status", [None, 503])
+async def test_composed_fallback_after_503(second_status, monkeypatch):
+    order = []
     primary = MockProviderModel("mock-primary", fail_status=503)
-    fallback = MockProviderModel("mock-fallback")
+    fallback = MockProviderModel("mock-fallback", fail_status=second_status)
+    request = MockProviderModel.request
+
+    async def tracked(model, *args, **kwargs):
+        order.append(model.model_name)
+        return await request(model, *args, **kwargs)
+
+    monkeypatch.setattr(MockProviderModel, "request", tracked)
     plan = FallbackModel(primary, fallback)
     messages = [ModelRequest(parts=[UserPromptPart(content="Return a short response.")])]
-
-    async def make_requests():
-        with pytest.raises(ModelHTTPError) as failed:
-            await plan.models[0].request(messages, None, ModelRequestParameters())
-        response = await plan.models[1].request(messages, None, ModelRequestParameters())
-        return failed.value.status_code, response
-
-    status_code, response = asyncio.run(make_requests())
-
-    assert status_code == 503
-    assert response.parts[0].content == "fallback answered"
-    assert primary.calls == 1
-    assert fallback.calls == 1
+    if second_status:
+        with pytest.raises(FallbackExceptionGroup) as failed:
+            await plan.request(messages, None, ModelRequestParameters())
+        assert [error.status_code for error in failed.value.exceptions] == [503, 503]
+    else:
+        response = await plan.request(messages, None, ModelRequestParameters())
+        assert response.parts[0].content == "fallback answered"
+    assert order == ["mock-primary", "mock-fallback"]
+    assert primary.calls == fallback.calls == 1
 
 
 def test_google_retry_options_are_bounded_and_exponential(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,6 +202,9 @@ def test_successful_review_emits_result_event(
 
     assert events[-1][0] == "result"
     assert "error" not in dict(events)
+    telemetry = events[-1][1]["telemetry"]
+    assert telemetry["tokens_in"] == 12 and telemetry["tokens_out"] == 6
+    assert telemetry["ttft_ms"] is not None
 
 
 def test_provider_status_code_is_in_sse_error_event(

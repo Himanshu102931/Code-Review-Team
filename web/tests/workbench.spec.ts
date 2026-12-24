@@ -29,6 +29,10 @@ test("dark controls, connection, pagination and question submission", async ({ p
   expect(await url.evaluate(el => getComputedStyle(el,"::placeholder").color)).toBe("rgb(183, 181, 170)");
   await page.getByText("API connection").click();
   await expect(page.getByLabel("Backend API address")).toHaveValue(baseURL!);
+  for (const field of await page.locator(".connection-panel input:not([type=checkbox]), .connection-panel select").all()) {
+    await expect(field).toHaveCSS("color", "rgb(241, 238, 231)");
+    await expect(field).toHaveCSS("-webkit-text-fill-color", "rgb(241, 238, 231)");
+  }
   await page.getByLabel("Service API key").fill("synthetic");
   await page.getByText("Check connection").click();
   await expect(page.getByText(/Service key accepted/)).toBeVisible();
@@ -46,6 +50,7 @@ test("dark controls, connection, pagination and question submission", async ({ p
   await page.getByLabel("Filter by severity").selectOption("low");
   await expect(page.locator("article")).toHaveCount(25);
   const box = page.getByLabel("Ask about this repository");
+  await expect(box).toHaveCSS("color", "rgb(241, 238, 231)");
   await box.fill("Explain");
   await box.press("Shift+Enter");
   await expect(box).toHaveValue("Explain\n");
@@ -106,4 +111,18 @@ test("mobile connection panel and incomplete review recovery", async ({page}) =>
   await expect(page.getByRole("alert")).toContainText("before a result");
   await expect(box).toHaveValue("Try again");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+});
+
+test("dark autofill uses the theme foreground and surface", async ({page, context}) => {
+  await page.goto("/");
+  await page.getByText("Dark", {exact:true}).click();
+  const session = await context.newCDPSession(page);
+  await session.send("DOM.enable");
+  await session.send("CSS.enable");
+  const {root} = await session.send("DOM.getDocument");
+  const {nodeId} = await session.send("DOM.querySelector", {nodeId: root.nodeId, selector:".url-row input"});
+  await session.send("CSS.forcePseudoState", {nodeId, forcedPseudoClasses:["autofill"]});
+  const field = page.getByLabel("Public GitHub repository URL");
+  await expect(field).toHaveCSS("-webkit-text-fill-color", "rgb(241, 238, 231)");
+  await expect(field).toHaveCSS("box-shadow", /1000px/);
 });

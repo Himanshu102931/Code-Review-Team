@@ -4,12 +4,12 @@ import subprocess
 import sys
 
 import pytest
+from conftest import build_zip
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.repo import loader, static_checks
 from app.repo.indexer import search_repo
-from conftest import build_zip
 
 pytestmark = pytest.mark.usefixtures("isolated_settings")
 
@@ -92,6 +92,34 @@ def test_evicted_source_keeps_history(issued_key):
         assert client.get(path, headers=headers).json()["source_available"]
         shutil.rmtree(repo.root.parent)
         assert not client.get(path, headers=headers).json()["source_available"]
-        result = client.post("/v1/agent/ask", headers=headers,
-                             json={"session_id": sid, "query": "Explain"})
+        result = client.post(
+            "/v1/agent/ask", headers=headers, json={"session_id": sid, "query": "Explain"}
+        )
         assert result.status_code == 404 and "expired" in result.json()["detail"]
+
+
+def test_clone_budget_and_private_diagnostics(monkeypatch):
+    class FakeClone:
+        returncode = 1
+        stderr = "private diagnostic"
+
+        def __init__(self, *args, **kwargs):
+            assert kwargs["stderr"] == subprocess.DEVNULL
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", FakeClone)
+    with pytest.raises(ValueError, match="Git clone failed") as failure:
+        loader.ingest_git_url("https://github.com/example/sample")
+    assert "private diagnostic" not in str(failure.value)
+    FakeClone.returncode = 0
+    monkeypatch.setattr(loader, "_disk_bytes", lambda path: get_settings().max_clone_bytes + 1)
+    with pytest.raises(ValueError, match="disk limit"):
+        loader.ingest_git_url("https://github.com/example/sample")

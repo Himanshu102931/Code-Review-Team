@@ -575,7 +575,7 @@ export default function App() {
             <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); setApiKey(""); setProviderKey(""); markConnectionChanged(); }} /></label>
             <label>Service API key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
             <div className="provider-row">
-              <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
+              <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); setProviderKey(""); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
               <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
             </div>
             <p>Your service key unlocks scans and saved sessions. Ask the server owner for one. For local setup, run <code>uv run python scripts/create_api_key.py create --label local</code> in backend. A provider key is only needed for AI when the server has none.</p>

@@ -1,0 +1,21 @@
+name: Compose smoke test
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DOMAIN: ":80"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start disposable stack without provider keys
+        run: |
+          touch backend/.env
+          docker compose up --build --wait --wait-timeout 120
+      - name: Check the web proxy and authenticated fixture ingestion
+        run: docker compose exec -T api /app/.venv/bin/python - < backend/tests/compose_smoke.py
+      - name: Stop stack
+        if: always()
+        run: docker compose down --volumes

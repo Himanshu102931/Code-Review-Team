@@ -48,6 +48,8 @@ app = FastAPI(
         "per API key; key management is CLI-only (scripts/create_api_key.py)."
     ),
 )
+
+
 class WorkLimit:
     """One VM worker. Hold capacity before multipart parsing through the last SSE byte."""
 
@@ -56,12 +58,18 @@ class WorkLimit:
         self.slot = threading.Lock()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
-        if (scope["type"] != "http" or scope["method"] != "POST" or
-                scope["path"].rstrip("/") not in {"/v1/repos/ingest", "/v1/agent/ask"}):
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"].rstrip("/") not in {"/v1/repos/ingest", "/v1/agent/ask"}
+        ):
             return await self.app(scope, receive, send)
         if not self.slot.acquire(blocking=False):
-            response = JSONResponse({"detail": "Review server busy. Retry in 5 seconds."},
-                                    status_code=503, headers={"Retry-After": "5"})
+            response = JSONResponse(
+                {"detail": "Review server busy. Retry in 5 seconds."},
+                status_code=503,
+                headers={"Retry-After": "5"},
+            )
             return await response(scope, receive, send)
         try:
             await self.app(scope, receive, send)
@@ -107,6 +115,14 @@ async def ready() -> dict[str, object]:
     except OSError as error:
         checks["repo_cache"] = f"unavailable ({type(error).__name__})"
     checks["scanners"] = scanner_availability()
+    checks["ai_review"] = {
+        "secret_scanner": checks["scanners"]["gitleaks"],
+        "server_key_configured": any(
+            key and key.get_secret_value().strip()
+            for key in (settings.gemini_api_key, settings.groq_api_key, settings.openrouter_api_key)
+        ),
+        "provider_verified": False,
+    }
     healthy = checks["database"] == "ok" and checks["repo_cache"] == "ok"
     if not healthy:
         raise HTTPException(status_code=503, detail=checks)
@@ -324,9 +340,7 @@ async def _stream_review(
             {
                 "detail": "All configured provider models failed.",
                 "status_code": last_failure.status_code if last_failure else 503,
-                "provider": _provider_name(
-                    auth, last_failure.model_name if last_failure else None
-                ),
+                "provider": _provider_name(auth, last_failure.model_name if last_failure else None),
                 "telemetry": _error_telemetry(started, repo, llm_calls_started),
             },
         )
@@ -407,7 +421,7 @@ async def ask_agent(
     except FileNotFoundError as error:
         raise HTTPException(
             status_code=404,
-            detail="Source expired. Analyze the same URL or upload the ZIP again, then reopen the session.",
+            detail="Source expired. Analyze the URL or ZIP again, then reopen this session.",
         ) from error
     history = store.get_history(body.session_id, auth.key_id) if body.session_id else []
     retain_repo(repo.repo_id)

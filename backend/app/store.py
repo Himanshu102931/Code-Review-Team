@@ -188,11 +188,3 @@ def get_history(
         used += len(content)
     history.reverse()
     return history  # type: ignore[return-value]
-
-
-def message_count(session_id: str) -> int:
-    with connection() as conn:
-        return conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()[0]
