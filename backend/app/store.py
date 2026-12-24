@@ -6,12 +6,14 @@ session operation re-validates ownership against the caller. Raw API keys are ne
 stored here; only the opaque key id issued by app.auth is used.
 """
 
+import json
 import secrets
 import time
 from typing import Literal
 
 from app.config import get_settings
 from app.db import connection
+from app.schemas import Finding
 
 
 class SessionLimitError(Exception):
@@ -120,6 +122,7 @@ def append_exchange(
     key_id: str,
     user_message: str,
     assistant_message: str,
+    findings: list[Finding] | None = None,
 ) -> None:
     """Persist one user message and the final assistant response, then trim to the limit."""
     settings = get_settings()
@@ -138,11 +141,16 @@ def append_exchange(
         for offset, (role, content) in enumerate(
             (("user", user_message), ("assistant", assistant_message)), start=1
         ):
-            conn.execute(
+            message = conn.execute(
                 "INSERT INTO messages (session_id, seq, role, content, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (session_id, seq + offset, role, content, now),
             )
+            if role == "assistant" and findings:
+                conn.execute(
+                    "INSERT INTO answer_findings VALUES (?, ?)",
+                    (message.lastrowid, json.dumps([f.model_dump(mode="json") for f in findings])),
+                )
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE session_id = ?",
             (session_id,),

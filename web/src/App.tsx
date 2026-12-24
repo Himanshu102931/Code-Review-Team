@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 import { useRef, useState, type FormEvent } from "react";
 
+import Markdown from "react-markdown";
+
 type Severity = "critical" | "high" | "medium" | "low" | "info";
 type Finding = {
   file: string;
@@ -47,7 +49,7 @@ type ReviewResult = {
   telemetry: Telemetry;
 };
 type Mode = "auto" | "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
-type ChatEntry = { role: "user" | "assistant"; content: string };
+type ChatEntry = { role: "user" | "assistant"; content: string; findings?: Finding[] };
 type ConnectionSettings = {
   apiBase: string;
   apiKey: string;
@@ -520,12 +522,10 @@ export default function App() {
                 throw new Error("Invalid review result. Please retry.");
               }
               setAnswer(result.answer);
-              setShown(25);
-              setFindings(result.findings);
               setTelemetry(result.telemetry);
               if (result.session_id) setSessionId(result.session_id);
               if (!sessionTitle) setSessionTitle(question.slice(0, 80));
-              setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
+              setMessages((current) => [...current, { role: "assistant", content: result.answer, findings: result.findings }]);
               void refreshSessions(headers()).catch(() => undefined);
               setStep("");
               void reader.cancel().catch(() => undefined);
@@ -673,7 +673,14 @@ export default function App() {
           <section className="chat-panel" aria-label="Repository questions">
             <div className="chat-header"><div><span className="eyebrow">{sessionTitle || "REPOSITORY SESSION"}</span><h2>Ask the code</h2></div><span className="session-state">{sessionId ? "Session saved" : "Ready"}</span></div>
             <div className="chat-body" aria-live="polite">
-              {messages.length === 0 && !answer ? <div className="chat-welcome"><div className="prompt-mark">/</div><h3>Start with a question.</h3><p>Ask what the project does, where a feature lives, or request a focused review.</p><div className="suggestions">{["What does this project implement?", "Review security issues", "Explain the main performance risks"].map((suggestion) => <button key={suggestion} type="button" onClick={() => setQuery(suggestion)}>{suggestion}<span>↗</span></button>)}</div></div> : <>{messages.map((message, index) => <div className={`message ${message.role}`} key={`${message.role}-${index}`}><span>{message.role === "user" ? "YOU" : "REVIEW TEAM"}</span><p>{message.content}</p></div>)}{answer && !messages.some((message) => message.role === "assistant" && message.content === answer) && <div className="message assistant"><span>REVIEW TEAM</span><p>{answer}</p></div>}{busy && !answer && <div className="thinking"><i />{step || "Reviewing repository evidence"}</div>}</>}
+              {messages.length === 0 && !answer ? <div className="chat-welcome"><div className="prompt-mark">/</div><h3>Start with a question.</h3><p>Ask what the project does, where a feature lives, or request a focused review.</p><div className="suggestions">{["What does this project implement?", "Review security issues", "Explain the main performance risks"].map((suggestion) => <button key={suggestion} type="button" onClick={() => setQuery(suggestion)}>{suggestion}<span>↗</span></button>)}</div></div> : <>{messages.map((message, index) => <div className={`message ${message.role}`} key={`${message.role}-${index}`}><span>{message.role === "user" ? "YOU" : "REVIEW TEAM"}</span>{message.role === "user" ? <p>{message.content}</p> : <>
+                <Markdown skipHtml disallowedElements={["img"]}>{message.content}</Markdown>
+                {!!message.findings?.length && <details><summary>Answer findings ({message.findings.length})</summary>
+                  <ul>{message.findings.map((finding, i) => <li key={i}>
+                    <strong>{finding.file}:{finding.line_start}</strong> · {finding.severity}
+                    <p>{finding.explanation}</p><pre>{finding.evidence_snippet}</pre>
+                  </li>)}</ul></details>}
+              </>}</div>)}{answer && !messages.some((message) => message.role === "assistant" && message.content === answer) && <div className="message assistant"><span>REVIEW TEAM</span><Markdown skipHtml disallowedElements={["img"]}>{answer}</Markdown></div>}{busy && !answer && <div className="thinking"><i />{step || "Reviewing repository evidence"}</div>}</>}
             </div>
             {expired && <p role="status">Source expired. Analyze the same repository revision or upload the ZIP again, then reopen this conversation.</p>}
             {busy && reviewController.current && <button type="button" onClick={() => reviewController.current?.abort()}>Cancel review</button>}

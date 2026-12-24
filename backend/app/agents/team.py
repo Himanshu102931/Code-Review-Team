@@ -113,7 +113,17 @@ def _summary_context(repo: IngestedRepo, report: StaticReport, query: str) -> st
         p for p in repo.files
         if Path(p).name.lower() in {"main.py", "app.py", "app.tsx", "main.tsx", "package.json"}
     ]
-    sources = exact_files or list(dict.fromkeys(named + entrypoints + list(report.symbols)))[:4]
+    if not repo.files:
+        raise ValueError("No indexed files are available for this question.")
+    terms = set(re.findall(r"[a-z]{3,}", lowered_query)) - SEARCH_STOPWORDS
+    matching = [
+        path for path in repo.files
+        if any(part in term or term in part for term in terms
+               for part in re.findall(r"[a-z]{3,}", Path(path).stem.lower()))
+    ]
+    matching.sort(key=lambda path: ("test" in path.lower(), len(path)))
+    sources = list(dict.fromkeys(exact_files + matching + named + entrypoints
+                                + list(report.symbols) + list(repo.files)))[:4]
     selected_files = list(dict.fromkeys(sources + readmes[:2] + list(repo.files[:100])))[:100]
     descriptions = "\n".join(f"- {path}" for path in selected_files)
     symbols = "\n".join(
@@ -123,7 +133,7 @@ def _summary_context(repo: IngestedRepo, report: StaticReport, query: str) -> st
         if relative in selected_files
     )
     excerpts = []
-    for relative in dict.fromkeys((exact_files[:2] or readmes[:1]) + sources[:4]):
+    for relative in dict.fromkeys(readmes[:1] + sources):
         if relative not in repo.files:
             continue
         path = (repo.root / relative).resolve()
@@ -158,7 +168,7 @@ def _relevant_findings(
         term.lower()
         for term in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query)
         if term.lower() not in SEARCH_STOPWORDS
-    } - path_terms
+    } - path_terms - {"issue", "issues", "risks", "vulnerability", "vulnerabilities"}
     if len(candidates) > 40:
         candidates = candidates[:40]
     if not terms:
@@ -250,8 +260,9 @@ def _analysis_context(
     mode: ReviewMode,
     query: str,
 ) -> str:
+    baseline = _summary_context(repo, report, query)
     if mode == ReviewMode.SUMMARY:
-        return _summary_context(repo, report, query)
+        return baseline
     if mode == ReviewMode.COMPLEXITY:
         findings = _relevant_findings(
             [finding for finding in report.findings if finding.category == "complexity"],
@@ -259,7 +270,7 @@ def _analysis_context(
             repo,
             report,
         )
-        return _complexity_context(repo, report, findings)
+        return (baseline + "\n\n" + _complexity_context(repo, report, findings))[:30000]
     if mode == ReviewMode.SECURITY:
         selected = [
             finding for finding in report.findings if finding.category in {"security", "secret"}
@@ -278,7 +289,7 @@ def _analysis_context(
         report.scanners_skipped.append(str(error))
         search_lines, truncated = [], False
     safe_lines = _redact_rg_lines(search_lines, report, repo)
-    pieces = [f"Static findings:\n{finding.model_dump_json()}" for finding in selected[:40]]
+    pieces = [baseline, *(f"Static findings:\n{f.model_dump_json()}" for f in selected[:40])]
     if safe_lines:
         pieces.append("Bounded query matches:\n" + "\n".join(safe_lines))
     if truncated:
@@ -344,7 +355,6 @@ async def _run_specialist(
     context = _analysis_context(repo, report, mode, query)
     history_text = "\n".join(f"{entry_role}: {content}" for entry_role, content in history or [])
     prompt = (
-        f"Requested mode: {mode.value}\n"
         f"Conversation history (earlier turns, bounded):\n"
         f"{wrap_untrusted('conversation history', history_text or '(no earlier turns)')}\n"
         f"User request:\n{wrap_untrusted('user request', query)}\n"
@@ -432,7 +442,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             mode,
             query,
             "complexity" if mode == ReviewMode.COMPLEXITY else "analysis",
-            f"Answer only in {mode.value} mode.",
+            "Address the latest question directly.",
             input_data.emit,
             input_data.history,
         )
@@ -481,6 +491,16 @@ async def _review(input_data: ReviewInput) -> AskResponse:
     answer = report.redactor.redact(
         "\n\n".join(output.answer.strip() for output in outputs if output.answer.strip())
     )
+    if mode == ReviewMode.SECURITY and findings and not any(f.file in answer for f in findings):
+        # Some providers put the entire review in the structured findings and return
+        # only an introduction as prose. Surface the cited observations in that case.
+        highlights = sorted(findings, key=lambda f: (
+            ["critical", "high", "medium", "low", "info"].index(f.severity)
+        ))
+        answer = report.redactor.redact("\n".join(
+            f"- `{f.file}:{f.line_start}` ({f.severity}): {f.explanation}"
+            for f in highlights[:3]
+        ))
     # Persist the exchange: explicit session, or create one so the caller can follow up.
     session_id = input_data.request.session_id
     try:
@@ -495,6 +515,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             input_data.auth.key_id,
             query,
             answer,
+            findings,
         )
     except FileNotFoundError:
         # Session vanished mid-request (deleted concurrently): start a fresh one.
@@ -508,6 +529,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             input_data.auth.key_id,
             query,
             answer,
+            findings,
         )
     telemetry = Telemetry(
         latency_ms=int((time.perf_counter() - input_data.started_at) * 1000),

@@ -1,3 +1,4 @@
+import json
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -90,7 +91,9 @@ def get_messages(
     session = _get_owned(session_id, auth.key_id)
     with connection() as conn:
         rows = conn.execute(
-            "SELECT role, content, created_at FROM messages WHERE session_id = ? ORDER BY seq",
+            "SELECT role, content, created_at, findings_json FROM messages "
+            "LEFT JOIN answer_findings ON message_id = messages.id "
+            "WHERE session_id = ? ORDER BY seq",
             (session_id,),
         ).fetchall()
     manifest = get_settings().repo_cache_dir / str(session["repo_id"]) / "manifest.json"
@@ -98,7 +101,10 @@ def get_messages(
         source_available=manifest.is_file(),
         session_id=session_id,
         messages=[
-            ChatMessage(role=row["role"], content=row["content"], created_at=row["created_at"])
+            ChatMessage(
+                role=row["role"], content=row["content"], created_at=row["created_at"],
+                findings=json.loads(row["findings_json"] or "[]"),
+            )
             for row in rows
         ],
     )

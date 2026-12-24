@@ -47,6 +47,8 @@ SCHEMA = [
         "FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE)"
     ),
     "CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, seq)",
+    "CREATE TABLE IF NOT EXISTS answer_findings (message_id INTEGER PRIMARY KEY "
+    "REFERENCES messages(id) ON DELETE CASCADE, findings_json TEXT NOT NULL)",
 ]
 
 

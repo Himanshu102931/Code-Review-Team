@@ -19,7 +19,7 @@ test("dark controls, connection, pagination and question submission", async ({ p
     sent.push(route.request().postDataJSON());
     if (sent.length === 1) return route.fulfill({ status: 503, json: { detail: "busy" } });
     return route.fulfill({ contentType: "text/event-stream",
-      body: "event: result\ndata: " + JSON.stringify({answer: "Received", findings, telemetry}) + "\n\n" });
+      body: "event: result\ndata: " + JSON.stringify({answer: "**Received**\n\n<img src=x onerror=alert(1)>", findings: [findings[1]], telemetry}) + "\n\n" });
   });
   await page.goto("/");
   await page.getByText("Dark", {exact:true}).click();
@@ -60,6 +60,10 @@ test("dark controls, connection, pagination and question submission", async ({ p
   await page.getByLabel("Review mode").selectOption("summary");
   await box.press("Enter");
   await expect(page.getByText("Received",{exact:true})).toBeVisible();
+  await expect(page.locator(".assistant strong").first()).toHaveText("Received");
+  await expect(page.locator(".assistant img")).toHaveCount(0);
+  await expect(page.getByText("Answer findings (1)")).toBeVisible();
+  await expect(page.locator(".findings-list article")).toHaveCount(25);
   expect(sent[1].mode).toBe("summary");
 });
 

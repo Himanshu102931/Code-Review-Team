@@ -154,6 +154,9 @@ button { color: inherit; }
 .message > span { color: var(--ink-muted); font: 10px "JetBrains Mono", monospace; }
 .message.user { padding-left: 20px; border-left: 2px solid var(--border); }
 .message.assistant { padding-left: 20px; border-left: 2px solid var(--ink-brand); }
+.message.assistant { overflow-wrap: anywhere; font-size: 13px; line-height: 1.65; }
+.message.assistant pre { overflow-x: auto; padding: 10px; background: var(--bg-subtle); }
+.message.assistant details { margin-top: 12px; }
 .message p { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.7; }
 .ask-form { position: relative; display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--border); background: var(--bg-surface); padding: 8px 8px 25px 12px; }
 .ask-form textarea { flex: 1; resize: vertical; max-height: 150px; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ink-primary); font-size: 12px; line-height: 1.5; }

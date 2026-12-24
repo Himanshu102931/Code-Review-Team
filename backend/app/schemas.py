@@ -126,6 +126,7 @@ class SessionListResponse(StrictModel):
 
 
 class ChatMessage(StrictModel):
+    findings: list[Finding] = Field(default_factory=list)
     role: Literal["user", "assistant"]
     content: str
     created_at: int

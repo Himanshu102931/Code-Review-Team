@@ -11,7 +11,7 @@ from pydantic import SecretStr, ValidationError
 
 from app.agents.models import make_agent
 from app.agents.router import RouteResult
-from app.agents.team import _redact_rg_lines
+from app.agents.team import _analysis_context, _redact_rg_lines
 from app.auth import AuthContext, issue_key, list_keys, revoke_key, verify_and_record
 from app.config import get_settings
 from app.repo.indexer import index_repo
@@ -21,7 +21,7 @@ from app.repo.static_checks import (
     StaticReport,
     run_static_checks,
 )
-from app.schemas import Finding, Severity
+from app.schemas import Finding, ReviewMode, Severity
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "mini_buggy"
 
@@ -47,6 +47,19 @@ def isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("mode", ReviewMode)
+def test_context_keeps_readme_and_named_source_without_matches(
+    isolated_settings, monkeypatch, mode
+):
+    repo = ingest_zip(_zip_fixture())
+    report = StaticReport([], ["gitleaks"], [], SecretRedactor())
+    monkeypatch.setattr("app.agents.team.search_repo", lambda *_: ([], False))
+    context = _analysis_context(repo, report, mode, "Explain buggy.py")
+    for name in ("README.md", "buggy.py"):
+        first_line = (repo.root / name).read_text(encoding="utf-8").splitlines()[0]
+        assert f"{name}:\n{first_line}" in context
 
 
 def test_api_keys_are_hashed_and_revocable(isolated_settings: None) -> None:
