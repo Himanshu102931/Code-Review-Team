@@ -340,13 +340,18 @@ async def _run_specialist(
     )
     await emit("metric", {"llm_call": 1})
     try:
-        result = await agent.run(prompt, usage_limits=usage_limits())
+        result = await agent.run(report.redactor.redact(prompt), usage_limits=usage_limits())
     finally:
         await plan.close()
     return result.output, plan, result
 
 
 async def _review(input_data: ReviewInput) -> AskResponse:
+    await input_data.emit("step", {"name": "static_scan"})
+    report = await asyncio.to_thread(run_static_checks, input_data.repo)
+    if "gitleaks" not in report.scanners_ran:
+        raise ValueError("AI review requires a successful Gitleaks scan. Check skipped checks.")
+    query = report.redactor.redact(input_data.request.query)
     await input_data.emit("step", {"name": "routing"})
     model_used: list[str] = []
     if input_data.request.mode is not None:
@@ -355,12 +360,10 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         calls, tokens_in, tokens_out = 0, None, None
     else:
         mode, _router_plan, router_result = await classify_request(
-            input_data.request.query, input_data.auth, input_data.emit
+            query, input_data.auth, input_data.emit
         )
         calls, tokens_in, tokens_out = _result_usage(router_result)
         model_used.extend(_result_model_names(router_result))
-    await input_data.emit("step", {"name": "static_scan"})
-    report = await asyncio.to_thread(run_static_checks, input_data.repo)
     outputs: list[AnalysisResult] = []
 
     if mode == ReviewMode.FULL_REVIEW:
@@ -371,7 +374,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
                     report,
                     input_data.auth,
                     ReviewMode.FULL_REVIEW,
-                    input_data.request.query,
+                    query,
                     "analysis",
                     (
                         "Review only concrete bugs and security vulnerabilities; "
@@ -387,7 +390,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
                     report,
                     input_data.auth,
                     ReviewMode.COMPLEXITY,
-                    input_data.request.query,
+                    query,
                     "complexity",
                     "Analyze only statically flagged complexity slices and their callers.",
                     input_data.emit,
@@ -415,7 +418,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             report,
             input_data.auth,
             mode,
-            input_data.request.query,
+            query,
             "complexity" if mode == ReviewMode.COMPLEXITY else "analysis",
             f"Answer only in {mode.value} mode.",
             input_data.emit,
@@ -453,7 +456,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
                 )
             )
         ],
-        input_data.request.query,
+        query,
         input_data.repo,
         report,
     )
@@ -471,12 +474,12 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             session_id = store.create_session(
                 input_data.auth.key_id,
                 input_data.repo.repo_id,
-                input_data.request.query[:80],
+                query[:80],
             )
         store.append_exchange(
             session_id,
             input_data.auth.key_id,
-            input_data.request.query,
+            query,
             answer,
         )
     except FileNotFoundError:
@@ -484,12 +487,12 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         session_id = store.create_session(
             input_data.auth.key_id,
             input_data.repo.repo_id,
-            input_data.request.query[:80],
+            query[:80],
         )
         store.append_exchange(
             session_id,
             input_data.auth.key_id,
-            input_data.request.query,
+            query,
             answer,
         )
     telemetry = Telemetry(

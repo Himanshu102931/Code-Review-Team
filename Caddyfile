@@ -1,5 +1,8 @@
 {$DOMAIN} {
     handle /v1/* {
+        request_body {
+            max_size 54MB
+        }
         reverse_proxy api:8000
     }
     handle {

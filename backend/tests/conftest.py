@@ -129,7 +129,7 @@ def quiet_review(monkeypatch: pytest.MonkeyPatch, fake_llm):
 
     monkeypatch.setattr(
         "app.agents.team.run_static_checks",
-        lambda repo: StaticReport([], ["fake-scan"], [], SecretRedactor()),
+        lambda repo: StaticReport([], ["gitleaks"], [], SecretRedactor()),
     )
     monkeypatch.setattr("app.agents.team.search_repo", lambda repo, query: ([], False))
     monkeypatch.setattr("app.main.resolve_model_plan", lambda auth, role: FakePlan())

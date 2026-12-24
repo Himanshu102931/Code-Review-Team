@@ -93,7 +93,7 @@ const severityFilters: { id: SeverityFilter; label: string }[] = [
   { id: "low", label: "Low" },
   { id: "info", label: "Info" },
 ];
-const connectionStorageKey = "code-review-team.connection.v1";
+const connectionStorageKey = "code-review-team.connection.v2";
 
 function readConnectionSettings(): ConnectionSettings & { saved: boolean } {
   const defaults = {
@@ -104,6 +104,7 @@ function readConnectionSettings(): ConnectionSettings & { saved: boolean } {
     saved: false,
   };
   try {
+    window.sessionStorage.removeItem("code-review-team.connection.v1");
     const raw = window.sessionStorage.getItem(connectionStorageKey);
     if (!raw) return defaults;
     const saved = JSON.parse(raw) as Partial<ConnectionSettings>;
@@ -119,6 +120,10 @@ function readConnectionSettings(): ConnectionSettings & { saved: boolean } {
   } catch {
     return defaults;
   }
+}
+
+function apiFetch(url: string, options: RequestInit) {
+  return fetch(url, { ...options, redirect: "error" });
 }
 
 async function readApiPayload(response: Response): Promise<unknown> {
@@ -257,12 +262,34 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  const connectionSaved = readConnectionSettings().saved;
+  const [remember, setRemember] = useState(() => readConnectionSettings().saved);
+  const [connectionSaved, setConnectionSaved] = useState(() => readConnectionSettings().saved);
+  const trustedOrigin = useRef(window.location.origin);
 
-  const headers = () => {
+  function backendOrigin() {
+    let url: URL;
+    try { url = new URL(apiBase.trim()); }
+    catch { throw new Error("Enter a valid backend origin."); }
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if ((url.protocol !== "https:" && !(local && url.protocol === "http:")) ||
+        url.username || url.password || url.pathname !== "/" || url.search || url.hash ||
+        apiBase.trim().replace(/\/$/, "") !== url.origin) {
+      throw new Error("Enter an HTTPS origin without a path. HTTP is allowed only on loopback.");
+    }
+    if (url.origin !== trustedOrigin.current) {
+      if (!window.confirm("Send service and review credentials to " + url.origin + "? Only trust a backend you control.")) {
+        throw new Error("Connection cancelled.");
+      }
+      trustedOrigin.current = url.origin;
+    }
+    return url.origin;
+  }
+
+  const headers = (review = false) => {
+    backendOrigin();
     if (!apiKey.trim()) throw new Error("Enter your service API key to continue.");
     const value: Record<string, string> = { "X-API-Key": apiKey.trim() };
-    if (providerKey.trim()) {
+    if (review && providerKey.trim()) {
       if (!provider) throw new Error("Choose a provider for the provider key.");
       value["X-Provider"] = provider;
       value["X-Provider-Key"] = providerKey.trim();
@@ -278,13 +305,15 @@ export default function App() {
       providerKey: providerKey.trim(),
     };
     try {
-      window.sessionStorage.setItem(connectionStorageKey, JSON.stringify(settings));
+      backendOrigin();
+      if (remember) window.sessionStorage.setItem(connectionStorageKey, JSON.stringify(settings));
+      setConnectionSaved(true);
       setApiBase(settings.apiBase);
       setApiKey(settings.apiKey);
       setProviderKey(settings.providerKey);
-      setError("Connection settings saved for this tab.");
-    } catch {
-      setError("Could not save connection settings in this browser tab.");
+      setConnectionStatus("");
+    } catch (error) {
+      setConnectionStatus(error instanceof Error ? error.message : "Could not save settings.");
     }
   }
 
@@ -293,7 +322,7 @@ export default function App() {
     setConnectionStatus("");
     try {
       const { "X-API-Key": key } = headers();
-      const response = await fetch(apiBase.trim().replace(/\/$/, "") + "/v1/sessions", {
+      const response = await apiFetch(apiBase.trim().replace(/\/$/, "") + "/v1/sessions", {
         headers: { "X-API-Key": key }, signal: AbortSignal.timeout(10000),
       });
       const payload = await readApiPayload(response);
@@ -308,6 +337,7 @@ export default function App() {
   }
 
   function markConnectionChanged() {
+    setConnectionSaved(false);
     setConnectionStatus("");
     try {
       window.sessionStorage.removeItem(connectionStorageKey);
@@ -318,7 +348,7 @@ export default function App() {
   }
 
   async function refreshSessions(requestHeaders: Record<string, string>) {
-    const response = await fetch(`${apiBase.replace(/\/$/, "")}/v1/sessions`, {
+    const response = await apiFetch(`${apiBase.replace(/\/$/, "")}/v1/sessions`, {
       headers: requestHeaders,
     });
     const payload = await readApiPayload(response);
@@ -348,7 +378,7 @@ export default function App() {
     setBusy(true);
     setStep("Loading saved conversation");
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${apiBase.replace(/\/$/, "")}/v1/sessions/${encodeURIComponent(session.id)}/messages`,
         { headers: headers() },
       );
@@ -386,7 +416,7 @@ export default function App() {
       const body = new FormData();
       if (file) body.append("file", file);
       else body.append("url", repoUrl.trim());
-      const response = await fetch(`${apiBase.replace(/\/$/, "")}/v1/repos/ingest`, {
+      const response = await apiFetch(`${apiBase.replace(/\/$/, "")}/v1/repos/ingest`, {
         method: "POST",
         headers: requestHeaders,
         body,
@@ -425,8 +455,8 @@ export default function App() {
     setBusy(true);
     setStep("Preparing relevant evidence");
     try {
-      const requestHeaders = { ...headers(), "Content-Type": "application/json" };
-      const response = await fetch(`${apiBase.replace(/\/$/, "")}/v1/agent/ask`, {
+      const requestHeaders = { ...headers(true), "Content-Type": "application/json" };
+      const response = await apiFetch(`${apiBase.replace(/\/$/, "")}/v1/agent/ask`, {
         method: "POST",
         headers: requestHeaders,
         body: JSON.stringify({
@@ -475,7 +505,7 @@ export default function App() {
               if (result.session_id) setSessionId(result.session_id);
               if (!sessionTitle) setSessionTitle(question.slice(0, 80));
               setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
-              void refreshSessions(requestHeaders).catch(() => undefined);
+              void refreshSessions(headers()).catch(() => undefined);
             }
             if (eventType === "error") {
               throw new Error(getErrorMessage({
@@ -517,17 +547,19 @@ export default function App() {
         <details className="connection-menu">
           <summary>API connection</summary>
           <div className="connection-panel">
-            <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); markConnectionChanged(); }} /></label>
+            <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); setApiKey(""); setProviderKey(""); markConnectionChanged(); }} /></label>
             <label>Service API key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
             <div className="provider-row">
               <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
               <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
             </div>
             <p>Your service key unlocks scans and saved sessions. Ask the server owner for one. For local setup, run <code>uv run python scripts/create_api_key.py create --label local</code> in backend. A provider key is only needed for AI when the server has none.</p>
+            <label><input type="checkbox" checked={remember} onChange={e => { setRemember(e.target.checked); markConnectionChanged(); }} /> Remember keys in this tab after reload</label>
             <div className="connection-save-row">
               <button type="button" className="connection-save" disabled={checking} onClick={checkConnection}>{checking ? "Checking…" : "Check connection"}</button>
               <button className="connection-save" type="button" onClick={saveConnection}>{connectionSaved ? "Saved" : "Save settings"}</button>
-              {connectionSaved && <span role="status">Saved for this tab</span>}
+              <button type="button" onClick={() => { setApiKey(""); setProviderKey(""); setRemember(false); markConnectionChanged(); }}>Forget keys</button>
+              {connectionSaved && <span role="status">{remember ? "Saved for this tab" : "Saved until reload"}</span>}
             </div>
             {connectionStatus && <p role="status">{connectionStatus}</p>}
           </div>
@@ -562,7 +594,7 @@ export default function App() {
         </form>
       </section>
 
-      {error && <div className={`error-banner${error === "Connection settings saved for this tab." ? " success-banner" : ""}`} role={error === "Connection settings saved for this tab." ? "status" : "alert"}>{error}<button onClick={() => setError("")} aria-label="Dismiss message">×</button></div>}
+      {error && <div className="error-banner" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss message">×</button></div>}
 
       {(repo || sessionId) && <>
         {repo && <>

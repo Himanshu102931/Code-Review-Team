@@ -50,6 +50,9 @@ class SecretRedactor:
         return PRIVATE_KEY.sub("[REDACTED PRIVATE KEY]", text)
 
     def redact_file(self, text: str, relative: str, start_line: int) -> str:
+        text = PRIVATE_KEY.sub(
+            lambda m: "[REDACTED PRIVATE KEY]" + "\n" * m.group().count("\n"), text
+        )
         lines = text.splitlines()
         secret_lines = self.secret_lines.get(relative, set())
         for offset, line in enumerate(lines):
@@ -91,7 +94,7 @@ def scanner_availability() -> dict[str, str]:
             "disabled"
             if not settings.oxlint_enabled
             else "available"
-            if shutil.which("oxlint") or shutil.which("npx.cmd") or shutil.which("npx")
+            if shutil.which("oxlint")
             else "missing"
         ),
     }
@@ -168,8 +171,8 @@ def _run_json(
         return None, f"{name}: executable not installed"
     try:
         result = subprocess.run(
-            command,
-            cwd=cwd,
+            [str(cwd.resolve()) if arg == "." else arg for arg in command],
+            cwd=cwd.parent,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -180,7 +183,7 @@ def _run_json(
     except OSError as error:
         return None, f"{name}: could not start ({type(error).__name__})"
     if result.returncode not in accepted_codes:
-        reason = result.stderr[-400:].strip() or f"exit code {result.returncode}"
+        reason = f"exit code {result.returncode}"
         return None, f"{name}: {reason}"
     try:
         return json.loads(result.stdout or "[]"), None
@@ -200,6 +203,10 @@ def _gitleaks(
         skipped.append("gitleaks: executable not installed")
         return
     with tempfile.TemporaryDirectory(prefix="gitleaks-report-") as temporary:
+        config = Path(temporary) / "rules.toml"
+        config.write_text("[extend]\nuseDefault = true\n", encoding="utf-8")
+        ignore = Path(temporary) / "empty.ignore"
+        ignore.touch()
         report_path = Path(temporary) / "report.json"
         try:
             result = subprocess.run(
@@ -209,6 +216,9 @@ def _gitleaks(
                     "--source",
                     str(repo.root),
                     "--no-git",
+                    "--config", str(config),
+                    "--gitleaks-ignore-path", str(ignore),
+                    "--ignore-gitleaks-allow",
                     "--report-format",
                     "json",
                     "--report-path",
@@ -226,10 +236,10 @@ def _gitleaks(
             skipped.append(f"gitleaks: could not start ({type(error).__name__})")
             return
         if result.returncode not in {0, 1}:
-            skipped.append(f"gitleaks: {result.stderr[-400:].strip() or 'scanner failed'}")
+            skipped.append("gitleaks: scanner failed")
             return
-        if not report_path.exists() and result.returncode == 1:
-            skipped.append("gitleaks: returned a leak status without a report")
+        if not report_path.exists():
+            skipped.append("gitleaks: did not produce a report")
             return
         try:
             records = (
@@ -238,6 +248,9 @@ def _gitleaks(
         except json.JSONDecodeError:
             skipped.append("gitleaks: returned invalid JSON")
             return
+    if not isinstance(records, list) or any(not isinstance(r, dict) for r in records):
+        skipped.append("gitleaks: malformed report")
+        return
     ran.append("gitleaks")
     for record in records:
         rule = str(record.get("RuleID", "rule"))
@@ -290,9 +303,9 @@ def _python_tools(
 
     ruff_executable = shutil.which("ruff")
     if ruff_executable:
-        ruff_command = [ruff_executable, "check", "--output-format", "json", "."]
+        ruff_command = [ruff_executable, "check", "--isolated", "--no-cache", "--output-format", "json", "."]
     else:
-        ruff_command = [sys.executable, "-m", "ruff", "check", "--output-format", "json", "."]
+        ruff_command = [sys.executable, "-m", "ruff", "check", "--isolated", "--no-cache", "--output-format", "json", "."]
     ruff, issue = _run_json("ruff", ruff_command, repo.root, {0, 1})
     if issue:
         skipped.append(issue)
@@ -315,7 +328,7 @@ def _python_tools(
 
     bandit, issue = _run_json(
         "bandit",
-        [sys.executable, "-m", "bandit", "-r", ".", "-f", "json", "-q"],
+        [sys.executable, "-m", "bandit", "--ignore-nosec", "--ini", os.devnull, "-r", ".", "-f", "json", "-q"],
         repo.root,
         {0, 1},
     )
@@ -406,25 +419,6 @@ def _python_tools(
                     findings.append(finding)
 
 
-def _oxlint_command() -> list[str] | None:
-    """Build a reproducible oxlint command: pinned version, never `@latest`."""
-    executable = shutil.which("oxlint")
-    if executable:
-        return [executable, "-f", "json", "."]
-    npx = shutil.which("npx.cmd") or shutil.which("npx")
-    if npx is None:
-        return None
-    command = [npx, "--yes", f"oxlint@{get_settings().oxlint_version}", "-f", "json", "."]
-    if os.name == "nt":
-        command = [
-            os.environ.get("COMSPEC", "cmd.exe"),
-            "/d",
-            "/c",
-            subprocess.list2cmdline(command),
-        ]
-    return command
-
-
 def _javascript_tool(
     repo: IngestedRepo,
     findings: list[Finding],
@@ -437,17 +431,20 @@ def _javascript_tool(
     if not get_settings().oxlint_enabled:
         skipped.append("oxlint: disabled by configuration")
         return
-    command = _oxlint_command()
-    if command is None:
-        skipped.append("oxlint: npx executable not installed")
+    executable = shutil.which("oxlint")
+    if not executable:
+        skipped.append("oxlint: preinstalled executable required")
         return
-    output, issue = _run_json(
-        "oxlint",
-        command,
-        repo.root,
-        {0, 1},
-        timeout=60,
-    )
+    with tempfile.TemporaryDirectory() as directory:
+        config = Path(directory) / "oxlint.json"
+        config.write_text("{}", encoding="utf-8")
+        output, issue = _run_json(
+            "oxlint",
+            [executable, "--config", str(config), "--no-ignore", "-f", "json", "."],
+            repo.root,
+            {0, 1},
+            timeout=60,
+        )
     if issue:
         skipped.append(issue)
         return
@@ -479,9 +476,13 @@ def _semgrep_tool(
     if shutil.which("semgrep") is None:
         skipped.append("semgrep: executable not installed")
         return
+    rules = get_settings().semgrep_rules
+    if not rules or not rules.is_file() or rules.resolve().is_relative_to(repo.root.resolve()):
+        skipped.append("semgrep: configure a trusted local SEMGREP_RULES file")
+        return
     output, issue = _run_json(
         "semgrep",
-        ["semgrep", "scan", "--json", "--quiet", "--config", "auto", "."],
+        ["semgrep", "scan", "--json", "--quiet", "--config", str(rules.resolve()), "--metrics=off", "."],
         repo.root,
         {0, 1},
         timeout=60,
@@ -550,7 +551,7 @@ def _read_cached_report(
         return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("version") != 2:
+        if data.get("version") != 3:
             return None, None
         secret_lines = {
             relative: set(lines) for relative, lines in data.get("secret_lines", {}).items()
@@ -655,7 +656,7 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
     report = StaticReport(findings, ran, skipped, redactor, index.symbols)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_data = {
-        "version": 2,
+        "version": 3,
         "findings": [finding.model_dump(mode="json") for finding in findings],
         "scanners_ran": ran,
         "scanners_skipped": skipped,

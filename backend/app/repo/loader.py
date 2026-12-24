@@ -341,7 +341,7 @@ def ingest_git_url(url: str) -> IngestedRepo:
             check=False,
         )
         if result.returncode:
-            raise ValueError(f"git clone failed: {result.stderr[-1000:].strip()}")
+            raise ValueError("Git clone failed. Check the public GitHub URL and retry.")
         commit_sha = subprocess.run(
             ["git", "-C", str(clone_root), "rev-parse", "HEAD"],
             capture_output=True,

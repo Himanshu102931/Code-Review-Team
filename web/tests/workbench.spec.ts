@@ -57,3 +57,25 @@ test("dark controls, connection, pagination and question submission", async ({ p
   await expect(page.getByText("Received",{exact:true})).toBeVisible();
   expect(sent[1].mode).toBe("summary");
 });
+
+test("credentials are opt-in, forgettable and origin-bound", async ({page}) => {
+  await page.goto("/");
+  await page.getByText("API connection").click();
+  const key = page.getByLabel("Service API key");
+  await key.fill("fixture");
+  await page.getByText("Save settings").click();
+  expect(await page.evaluate(() => sessionStorage.length)).toBe(0);
+  await page.getByLabel(/Remember keys/).check();
+  await page.getByText("Save settings").click();
+  await page.reload();
+  await page.getByText("API connection").click();
+  await expect(key).toHaveValue("fixture");
+  await page.getByText("Forget keys").click();
+  await expect(key).toHaveValue("");
+  expect(await page.evaluate(() => sessionStorage.length)).toBe(0);
+  await key.fill("fixture");
+  await page.getByLabel("Backend API address").fill("http://example.org");
+  await expect(key).toHaveValue("");
+  await page.getByText("Check connection").click();
+  await expect(page.getByText(/only on loopback/)).toBeVisible();
+});

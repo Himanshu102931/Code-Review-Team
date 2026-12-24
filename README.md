@@ -41,3 +41,26 @@ The service treats submitted repositories as untrusted input and does not execut
 ## Current scope
 
 The backend and web client are under active development. Production deployment and a measured benchmark report have not been added yet. See [DESIGN.md](DESIGN.md) for the interface design reference.
+
+### Deployment and scanner boundaries
+
+Use one API instance behind Caddy. Set the production CORS allow-list to the exact
+HTTPS web origin, including a nonstandard port if applicable. Publish only ports
+80 and 443. Restrict SSH to administrator addresses in the Azure network security
+group. CORS controls browser reads. Every private request still needs a service key.
+Caddy allows 54 MB including multipart framing. ZIP content has a separate 50 MiB limit.
+
+The backend image includes Gitleaks 8.24.3, ripgrep, Ruff, Bandit, Radon and
+offline Python, JavaScript, TypeScript and TSX grammars. Install Gitleaks locally
+before requesting an AI review. Static analysis remains available without it.
+To provision additional grammars during trusted setup, use the language pack's
+Pack.download with the intended language names. Review requests never install tools.
+Optional oxlint must be preinstalled (recommended 1.99.0). Semgrep requires a
+preinstalled binary and a trusted local SEMGREP_RULES file outside the repository cache.
+Inspect Skipped checks for actual coverage.
+
+**Proposed isolation step.** Run scans in a disposable non-root worker with a
+read-only source mount, no provider credentials, no network or Docker socket,
+a bounded scratch volume and CPU, memory, process and time limits. Validate the
+returned report before handing masked excerpts to the API. The current subprocesses
+still share the API container, so use a trusted audience until this is in place.

@@ -317,6 +317,7 @@ async def _stream_review(
     except ValueError as error:
         message = str(error)
         if message not in {
+            "AI review requires a successful Gitleaks scan. Check skipped checks.",
             "No LLM provider key is configured; set a server key or use BYOK headers",
             "BYOK provider and key must be supplied together",
         }:

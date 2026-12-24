@@ -463,7 +463,10 @@ def _parser(language: str):
         return Parser(Language(grammar()))
     from tree_sitter_language_pack import Pack
 
-    return Pack.new().parser(language)
+    pack = Pack.new()
+    if language not in pack.downloaded_languages():
+        raise LookupError("grammar not installed")
+    return pack.parser(language)
 
 
 def index_repo(repo: IngestedRepo) -> RepoIndex:

@@ -8,6 +8,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git ripgrep ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=ghcr.io/gitleaks/gitleaks:v8.24.3 /usr/bin/gitleaks /usr/local/bin/gitleaks
+RUN gitleaks version
+
 COPY pyproject.toml uv.lock .python-version ./
 RUN pip install --no-cache-dir uv \
     && uv sync --frozen --no-dev --no-install-project

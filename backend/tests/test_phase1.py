@@ -197,3 +197,56 @@ def test_test_assert_filter_and_tsx(isolated_settings, monkeypatch):
     monkeypatch.setattr("app.repo.indexer._parser", lambda lang: 1 / 0)
     broken = index_repo(repo)
     assert not broken.parsed and len(broken.skipped) == 2
+
+
+def test_mask_multiline_and_generic_candidate(isolated_settings, monkeypatch):
+    import json
+    import subprocess
+
+    from app.repo import static_checks
+
+    repo = ingest_zip(_zip_fixture())
+    redactor = SecretRedactor()
+    block = "-----BEGIN PRIVATE KEY-----\nexample-line\n-----END PRIVATE KEY-----"
+    assert "example-line" not in redactor.redact_file(block, "file", 1)
+
+    def scan(command, **kwargs):
+        report = Path(command[command.index("--report-path") + 1])
+        report.write_text(json.dumps([{"File": "buggy.py", "StartLine": 1,
+                                       "RuleID": "generic-api-key", "Secret": "example"}]))
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(static_checks.shutil, "which", lambda cmd: cmd)
+    monkeypatch.setattr(subprocess, "run", scan)
+    findings = []
+    static_checks._gitleaks(repo, findings, redactor, [], [])
+    assert "candidate" in findings[0].explanation
+    assert findings[0].severity == Severity.MEDIUM
+    assert "example" not in redactor.redact("example")
+
+
+async def test_review_requires_secret_scan(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.agents.team import _review
+
+    async def emit(*args):
+        pass
+
+    monkeypatch.setattr("app.agents.team.run_static_checks",
+                        lambda repo: StaticReport([], [], ["gitleaks"], SecretRedactor()))
+    with pytest.raises(ValueError, match="Gitleaks"):
+        await _review(SimpleNamespace(repo=None, emit=emit))
+
+
+def test_cors_preflight(isolated_settings):
+    from app.main import app
+
+    origin = get_settings().cors_origins.split(",")[0].strip()
+    with TestClient(app) as client:
+        for value, allowed in [(origin, True), ("https://unlisted.invalid", False)]:
+            response = client.options("/v1/sessions", headers={
+                "Origin": value, "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "X-API-Key",
+            })
+            assert ("access-control-allow-origin" in response.headers) is allowed

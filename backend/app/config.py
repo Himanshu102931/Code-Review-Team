@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     # Review streaming
     review_timeout_seconds: float = Field(default=300, ge=5, le=900)
     # Optional scanners
+    semgrep_rules: Path | None = None
     oxlint_enabled: bool = True
     oxlint_version: str = "1.99.0"
     gemini_api_key: SecretStr | None = None
@@ -62,7 +63,7 @@ class Settings(BaseSettings):
     def restrict_production_cors(self) -> "Settings":
         if self.environment == "production":
             origins = [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
-            if not origins or "*" in origins:
+            if not origins or any("*" in origin for origin in origins):
                 raise ValueError(
                     "production requires an explicit CORS allow-list; wildcard origins are refused"
                 )
