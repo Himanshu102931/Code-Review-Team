@@ -1,0 +1,17 @@
+services:
+  api:
+    build: ./backend
+    env_file: ./backend/.env
+    volumes: ["data:/app/.data", "cache:/app/.cache"]
+    restart: unless-stopped
+  web:
+    build: ./web
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+    restart: unless-stopped
+volumes:
+  data:
+  cache:
+  caddy:
