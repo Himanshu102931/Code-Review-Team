@@ -93,11 +93,14 @@ const severityFilters: { id: SeverityFilter; label: string }[] = [
   { id: "low", label: "Low" },
   { id: "info", label: "Info" },
 ];
-const connectionStorageKey = "code-review-team.connection.v2";
+const localUI = import.meta.env.DEV && import.meta.env.VITE_LOCAL_UI === "1"
+  && window.location.origin === "http://localhost:3001";
+const localOrigin = "http://127.0.0.1:8001";
+const connectionStorageKey = localUI ? "code-review-team.local.v1" : "code-review-team.connection.v2";
 
 function readConnectionSettings(): ConnectionSettings & { saved: boolean } {
   const defaults = {
-    apiBase: import.meta.env.DEV ? "http://127.0.0.1:8000" : window.location.origin,
+    apiBase: localUI ? localOrigin : import.meta.env.DEV ? "http://127.0.0.1:8000" : window.location.origin,
     apiKey: "",
     provider: "",
     providerKey: "",
@@ -267,7 +270,8 @@ export default function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const [remember, setRemember] = useState(() => readConnectionSettings().saved);
   const [connectionSaved, setConnectionSaved] = useState(() => readConnectionSettings().saved);
-  const trustedOrigin = useRef(window.location.origin);
+  const trustedOrigin = useRef(localUI ? localOrigin : window.location.origin);
+  const automaticLogin = localUI && apiBase === localOrigin && !apiKey.trim();
 
   function backendOrigin() {
     let url: URL;
@@ -290,8 +294,8 @@ export default function App() {
 
   const headers = (review = false) => {
     backendOrigin();
-    if (!apiKey.trim()) throw new Error("Enter your service API key to continue.");
-    const value: Record<string, string> = { "X-API-Key": apiKey.trim() };
+    if (!automaticLogin && !apiKey.trim()) throw new Error("Enter your service API key to continue.");
+    const value: Record<string, string> = automaticLogin ? { "X-Local-UI": "1" } : { "X-API-Key": apiKey.trim() };
     if (review && providerKey.trim()) {
       if (!provider) throw new Error("Choose a provider for the provider key.");
       value["X-Provider"] = provider;
@@ -324,14 +328,14 @@ export default function App() {
     setChecking(true);
     setConnectionStatus("");
     try {
-      const { "X-API-Key": key } = headers();
+      const checkHeaders = headers();
       const response = await apiFetch(apiBase.trim().replace(/\/$/, "") + "/v1/sessions", {
-        headers: { "X-API-Key": key }, signal: AbortSignal.timeout(10000),
+        headers: checkHeaders, signal: AbortSignal.timeout(10000),
       });
       const payload = await readApiPayload(response);
       if (!response.ok) throw new Error(getErrorMessage(payload));
       if (!Array.isArray((payload as { sessions?: unknown }).sessions)) throw new Error("Unexpected API response.");
-      setConnectionStatus("Service key accepted. AI provider not tested.");
+      setConnectionStatus(automaticLogin ? "Local connection verified. AI provider not tested." : "Service key accepted. AI provider not tested.");
     } catch (caught) {
       setConnectionStatus(requestErrorMessage(caught, "Connection check failed.", apiBase));
     } finally {
@@ -573,12 +577,12 @@ export default function App() {
           <summary>API connection</summary>
           <div className="connection-panel">
             <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); setApiKey(""); setProviderKey(""); markConnectionChanged(); }} /></label>
-            <label>Service API key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
+            <label>Service API key<input placeholder={automaticLogin ? "Automatic on this computer" : ""} type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
             <div className="provider-row">
               <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); setProviderKey(""); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
               <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
             </div>
-            <p>Your service key unlocks scans and saved sessions. Ask the server owner for one. For local setup, run <code>uv run python scripts/create_api_key.py create --label local</code> in backend. A provider key is only needed for AI when the server has none.</p>
+            {automaticLogin ? <p>VS Code handles local sign-in. Keep Server key to use the configured provider.</p> : <p>Your service key unlocks scans and saved sessions. Ask the server owner for one. For local setup, run <code>uv run python scripts/create_api_key.py create --label local</code> in backend. A provider key is only needed for AI when the server has none.</p>}
             <label><input type="checkbox" checked={remember} onChange={e => { setRemember(e.target.checked); markConnectionChanged(); }} /> Remember keys in this tab after reload</label>
             <div className="connection-save-row">
               <button type="button" className="connection-save" disabled={checking} onClick={checkConnection}>{checking ? "Checking…" : "Check connection"}</button>
@@ -599,8 +603,8 @@ export default function App() {
         </div>}
       </header>
 
-      <section className={repo ? "hero compact" : "hero"} id="top">
-        {!repo && <><p className="eyebrow">Repository understanding · code evidence · review</p><h1>REVIEW<br />THE REAL<br /><em>CODE.</em></h1></>}
+      <section className={repo || sessionId ? "hero compact" : "hero"} id="top">
+        {!repo && !sessionId && <><p className="eyebrow">Repository understanding · code evidence · review</p><h1>REVIEW<br />THE REAL<br /><em>CODE.</em></h1></>}
         <form className="ingest-form" onSubmit={ingest}>
           <div className="source-switch">
             <label className={!file ? "source selected" : "source"}>

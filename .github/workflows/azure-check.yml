@@ -1,0 +1,24 @@
+name: Verify Azure deployment
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  https:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      SITE: https://himanshu-coderreview.centralindia.cloudapp.azure.com
+    steps:
+      - name: Verify deployed revision, homepage, icon and API authentication
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --max-time 20 "$SITE/" | grep -F "Code Review Team" > /dev/null
+          curl --fail --silent --show-error --max-time 20 "$SITE/favicon.svg" | grep -F "<svg" > /dev/null
+          curl --fail --silent --show-error --max-time 20 "$SITE/v1/ready" |
+            jq -e --arg revision "$GITHUB_SHA" '
+              .status == "ready" and .revision == $revision and
+              .scanners.gitleaks == "available" and .ai_review.server_key_configured'
+          test "$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' \
+            -d '{"repository_url":"https://github.com/example/demo","message":"Summarize"}' \
+            "$SITE/v1/agent/review")" = 401

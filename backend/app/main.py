@@ -1,11 +1,12 @@
 import asyncio
 import json
 import logging
+import os
 import subprocess
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -35,7 +36,13 @@ from app.repo.loader import (
     retain_repo,
 )
 from app.repo.static_checks import run_static_checks, scanner_availability
-from app.schemas import AskRequest, RepoIngestResponse, Telemetry
+from app.schemas import (
+    AgentReviewRequest,
+    AgentReviewResponse,
+    AskRequest,
+    RepoIngestResponse,
+    Telemetry,
+)
 from app.sessions import router as sessions_router
 
 logger = logging.getLogger("code_review_team")
@@ -61,7 +68,9 @@ class WorkLimit:
         if (
             scope["type"] != "http"
             or scope["method"] != "POST"
-            or scope["path"].rstrip("/") not in {"/v1/repos/ingest", "/v1/agent/ask"}
+            or scope["path"].rstrip("/") not in {
+                "/v1/repos/ingest", "/v1/agent/ask", "/v1/agent/review"
+            }
         ):
             return await self.app(scope, receive, send)
         if not self.slot.acquire(blocking=False):
@@ -87,7 +96,7 @@ app.add_middleware(
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Content-Type", "X-API-Key", "X-Provider-Key", "X-Provider"],
+    allow_headers=["Content-Type", "X-API-Key", "X-Local-UI", "X-Provider-Key", "X-Provider"],
 )
 app.include_router(sessions_router)
 
@@ -101,7 +110,7 @@ async def health() -> dict[str, str]:
 @app.get("/v1/ready")
 async def ready() -> dict[str, object]:
     """Readiness probe: database writable, repo cache present, tool availability."""
-    checks: dict[str, object] = {}
+    checks: dict[str, object] = {"revision": os.environ.get("CRT_REVISION", "local")}
     try:
         with store.connection() as conn:
             conn.execute("SELECT 1").fetchone()
@@ -303,9 +312,10 @@ async def _stream_review(
         result = result.model_copy(update={"telemetry": telemetry})
         yield _event("result", result.model_dump(mode="json"))
     except TimeoutError:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         yield _event(
             "error",
             {
@@ -334,6 +344,10 @@ async def _stream_review(
         )
     except FallbackExceptionGroup as error:
         failures = _fallback_http_errors(error)
+        logger.warning(
+            "Model retries exhausted: %s",
+            [(type(e).__name__, getattr(e, "status_code", None)) for e in error.exceptions],
+        )
         last_failure = failures[-1] if failures else None
         yield _event(
             "error",
@@ -398,6 +412,21 @@ async def ask_agent(
     request: Request,
     auth: Annotated[AuthContext, Depends(authenticate)],
 ) -> EventSourceResponse:
+    repo, history = await _prepare_review(body, request, auth)
+    return EventSourceResponse(
+        _stream_review(
+            repo, body, auth, time.perf_counter(), request.is_disconnected, history,
+            get_settings().review_timeout_seconds,
+        ),
+        ping=15,
+        send_timeout=30,
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def _prepare_review(
+    body: AskRequest, request: Request, auth: AuthContext
+) -> tuple[IngestedRepo, list[HistoryEntry]]:
     started = time.perf_counter()
     if body.session_id:
         try:
@@ -438,17 +467,36 @@ async def ask_agent(
             },
         ) from error
 
-    return EventSourceResponse(
-        _stream_review(
-            repo,
-            body,
-            auth,
-            started,
-            request.is_disconnected,
-            history,
-            get_settings().review_timeout_seconds,
-        ),
-        ping=15,
-        send_timeout=30,
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    return repo, history
+
+
+@app.post("/v1/agent/review", response_model=AgentReviewResponse)
+async def review_repository(
+    body: AgentReviewRequest,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(authenticate)],
+) -> AgentReviewResponse:
+    """Review a public GitHub repository in one JSON request, without an SSE client."""
+    started = time.perf_counter()
+    scan = await ingest_repository(auth, url=body.repository_url)
+    question = AskRequest(repo_id=scan.repo_id, query=body.message, mode=body.mode)
+    repo, history = await _prepare_review(question, request, auth)
+    events = _stream_review(
+        repo, question, auth, started, request.is_disconnected, history,
+        get_settings().review_timeout_seconds,
     )
+    async with aclosing(events):
+        async for event in events:
+            if event["event"] == "result":
+                return AgentReviewResponse(
+                    **json.loads(event["data"]), repo_id=repo.repo_id, commit_sha=repo.commit_sha
+                )
+            if event["event"] == "error":
+                failure = json.loads(event["data"])
+                code = failure.get("status_code")
+                # A provider credential rejection is upstream, not a class key failure.
+                raise HTTPException(
+                    status_code=code if code in {429, 503, 504} else 502,
+                    detail=failure["detail"],
+                )
+    raise HTTPException(status_code=503, detail="Review interrupted. Retry later.")

@@ -21,6 +21,10 @@ def smoke():
         assert ready["ai_review"]["secret_scanner"] == "available"
         assert not ready["ai_review"]["server_key_configured"]
         assert client.get("/v1/sessions").status_code == 401
+        local = {"Origin": "http://localhost:3001", "X-Local-UI": "1"}
+        assert client.get("/v1/sessions", headers=local).status_code == 401
+        payload = {"repository_url": "https://github.com/example/demo", "message": "Summarize"}
+        assert client.post("/v1/agent/review", json=payload).status_code == 401
         key_id, key = issue_key("compose-smoke")
         try:
             headers = {"X-API-Key": key}

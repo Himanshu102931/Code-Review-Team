@@ -102,7 +102,19 @@ def _summary_context(repo: IngestedRepo, report: StaticReport, query: str) -> st
         for relative in repo.files
         if relative.lower() in lowered_query or Path(relative).name.lower() in lowered_query
     ]
-    selected_files = exact_files or list(repo.files[:100])
+    # Give overview requests real source evidence even when no file is named.
+    readmes = [p for p in repo.files if Path(p).name.lower() in {"readme.md", "readme.rst"}]
+    readmes.sort(key=lambda p: p.count("/"))
+    named = [
+        path for path, entries in report.symbols.items()
+        if path in repo.files and any(str(e["name"]).lower() in lowered_query for e in entries)
+    ]
+    entrypoints = [
+        p for p in repo.files
+        if Path(p).name.lower() in {"main.py", "app.py", "app.tsx", "main.tsx", "package.json"}
+    ]
+    sources = exact_files or list(dict.fromkeys(named + entrypoints + list(report.symbols)))[:4]
+    selected_files = list(dict.fromkeys(sources + readmes[:2] + list(repo.files[:100])))[:100]
     descriptions = "\n".join(f"- {path}" for path in selected_files)
     symbols = "\n".join(
         f"{relative}: "
@@ -110,25 +122,21 @@ def _summary_context(repo: IngestedRepo, report: StaticReport, query: str) -> st
         for relative, entries in list(report.symbols.items())[:100]
         if relative in selected_files
     )
-    readmes = [
-        path for path in selected_files if Path(path).name.lower() in {"readme.md", "readme.rst"}
-    ]
-    excerpts: list[str] = []
-    if exact_files:
-        for relative in exact_files[:4]:
-            lines = (
-                (repo.root / relative).read_text(encoding="utf-8", errors="replace").splitlines()
-            )
-            excerpt = "\n".join(lines[:120])
-            excerpts.append(f"{relative}:\n{report.redactor.redact_file(excerpt, relative, 1)}")
-    for relative in readmes[:2]:
-        lines = (repo.root / relative).read_text(encoding="utf-8", errors="replace").splitlines()
-        excerpt = "\n".join(lines[:80])
-        excerpts.append(report.redactor.redact_file(excerpt, relative, 1))
+    excerpts = []
+    for relative in dict.fromkeys((exact_files[:2] or readmes[:1]) + sources[:4]):
+        if relative not in repo.files:
+            continue
+        path = (repo.root / relative).resolve()
+        if not path.is_relative_to(repo.root.resolve()):
+            continue
+        with path.open(encoding="utf-8", errors="replace") as source:
+            excerpt = source.read(4000 if relative in readmes or relative in exact_files else 1500)
+        excerpts.append(f"{relative}:\n{report.redactor.redact_file(excerpt, relative, 1)}")
     return (
-        f"Repository file inventory:\n{descriptions}\n\n"
-        f"Tree-sitter symbol map:\n{symbols}\n\nREADME excerpts:\n" + "\n\n".join(excerpts)
-    )
+        f"Repository file inventory:\n{descriptions[:1800]}\n\n"
+        f"Source excerpts:\n" + "\n\n".join(excerpts)
+        + f"\n\nTree-sitter symbol map:\n{symbols[:1800]}"
+    )[:14000]
 
 
 def _relevant_findings(
@@ -470,7 +478,9 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         for finding in deterministic
         if (finding.file, finding.line_start, finding.line_end) not in existing
     )
-    answer = "\n\n".join(output.answer.strip() for output in outputs if output.answer.strip())
+    answer = report.redactor.redact(
+        "\n\n".join(output.answer.strip() for output in outputs if output.answer.strip())
+    )
     # Persist the exchange: explicit session, or create one so the caller can follow up.
     session_id = input_data.request.session_id
     try:

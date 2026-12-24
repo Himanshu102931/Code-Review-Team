@@ -94,6 +94,19 @@ class AskResponse(StrictModel):
     session_id: str | None = None
 
 
+class AgentReviewRequest(StrictModel):
+    repository_url: str = Field(
+        max_length=300, pattern=r"^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/?$"
+    )
+    message: str = Field(min_length=1, max_length=12000, pattern=r"\S")
+    mode: ReviewMode | None = None
+
+
+class AgentReviewResponse(AskResponse):
+    repo_id: str
+    commit_sha: str
+
+
 class SessionCreateRequest(StrictModel):
     repo_id: str = Field(min_length=1, max_length=128)
     title: str = Field(default="", max_length=200)

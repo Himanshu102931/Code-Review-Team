@@ -2,6 +2,22 @@
 
 Code Review Team is a repository analysis service with a FastAPI backend and a React + TypeScript web client. The current implementation supports ZIP and public GitHub repository ingestion, deterministic static checks, repository questions and reviews over an authenticated API, and persistent conversation sessions.
 
+## Run locally in VS Code
+
+Open the repository root. Install Python 3.12, uv, Node 22+, Git, ripgrep and Gitleaks.
+Run `npm --prefix web ci` once. If necessary, create `backend/.env` from the example
+and configure Gemini privately. Never overwrite an existing configuration.
+Press **Ctrl+Shift+B** and open [localhost:3001](http://localhost:3001).
+Use **Tasks → Terminate Task** to stop both tasks. The development launcher
+authenticates the local browser automatically on port 8001. The credential rotates
+on restart and stays inside Python. Use this mode only on a trusted personal computer.
+The normal API and public site still require service keys.
+
+## Class integration
+
+Use the [one-request JSON API](CLASS_API.md) from the integration server.
+A class key grants access only to the review route. Keep it out of browser code.
+
 ## Backend quick start
 
 Requirements: Python 3.12 and [uv](https://docs.astral.sh/uv/).
@@ -9,9 +25,9 @@ Requirements: Python 3.12 and [uv](https://docs.astral.sh/uv/).
 ```powershell
 cd backend
 uv sync
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 uv run python scripts/create_api_key.py create --label local
-uv run uvicorn app.main:app --reload
+uv run python -m uvicorn app.main:app --reload
 ```
 
 Set `GEMINI_API_KEY` in `backend/.env` or send a provider and provider key with API requests. Keep `.env` private. The API key printed by the key command is shown once; store it as `CODE_REVIEW_API_KEY` for the CLI.
@@ -32,7 +48,7 @@ Open `http://localhost:3000`, enter the service API key created above, then subm
 
 ## Screenshots
 
-<!-- Add a screenshot of a real, connected review workspace after a live run. -->
+![Saved response to a synthetic Python review in the local browser](images/local-review.png)
 
 ## Repository limits and safety
 
@@ -40,7 +56,7 @@ The service treats submitted repositories as untrusted input and does not execut
 
 ## Current scope
 
-The backend and web client are under active development. Production deployment and a measured benchmark report have not been added yet. See [DESIGN.md](DESIGN.md) for the interface design reference.
+The backend and web client are under active development. The Azure release checks are below. A measured benchmark report is still pending. See [DESIGN.md](DESIGN.md) for the interface design reference.
 
 ### Deployment and scanner boundaries
 
@@ -75,6 +91,16 @@ still share the API container, so use a trusted audience until this is in place.
    checks that the built homepage loads on its loopback-only listener.
    Readiness covers storage and reports
    scanner and server-key availability. Neither check contacts an AI provider.
+   Set `CRT_REVISION` to the deployed commit SHA when starting the release.
+   For a VM that builds from the checked-out revision, run the following from
+   the repository root on the VM.
+
+   ```bash
+   CRT_REVISION="$(git rev-parse HEAD)" docker compose up -d --build --wait
+   ```
+
+   Run **Verify Azure deployment** in GitHub Actions for the same revision.
+   It checks the public homepage, favicon, readiness and class API authentication.
 3. Verify the public HTTPS certificate, homepage and `/v1/ready` through the
    same hostname. Use Check connection with a separate revocable test key.
    Submit a small synthetic ZIP containing a Python function. Confirm that

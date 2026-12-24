@@ -47,11 +47,16 @@ def verify_and_record(raw_key: str, route: str) -> str:
     settings = get_settings()
     with connection(immediate=True) as conn:
         rows = conn.execute(
-            "SELECT id, key_hash FROM api_keys WHERE revoked_at IS NULL"
+            "SELECT id, key_hash, label FROM api_keys WHERE revoked_at IS NULL"
         ).fetchall()
         key_id = None
+        limit = settings.rate_limit_requests
         for row in rows:
             if hmac.compare_digest(digest, row["key_hash"]):
+                if row["label"].startswith("class-agent:"):
+                    if route != "/v1/agent/review":
+                        raise HTTPException(status_code=403, detail="Use the class review endpoint")
+                    limit = min(limit, 6)
                 key_id = row["id"]
         if key_id is None:
             raise HTTPException(status_code=401, detail="Invalid API key")
@@ -67,7 +72,7 @@ def verify_and_record(raw_key: str, route: str) -> str:
             "SELECT COUNT(*) FROM usage WHERE key_id = ? AND occurred_at >= ?",
             (key_id, now - settings.rate_limit_window_seconds),
         ).fetchone()[0]
-        if count >= settings.rate_limit_requests:
+        if count >= limit:
             retry_after = max(
                 1,
                 settings.rate_limit_window_seconds - (now - (oldest or now)),
@@ -101,6 +106,16 @@ async def authenticate(
     x_provider_key: str | None = Header(default=None, alias="X-Provider-Key"),
     x_provider: str | None = Header(default=None, alias="X-Provider"),
 ) -> AuthContext:
+    if (
+        not x_api_key
+        and get_settings().environment == "development"
+        and request.client and request.client.host == "127.0.0.1"
+        and request.headers.get("host") == "127.0.0.1:8001"
+        and request.headers.get("origin") == "http://localhost:3001"
+        and request.headers.get("x-local-ui") == "1"
+        and not request.headers.get("x-forwarded-for")
+    ):
+        x_api_key = getattr(request.app.state, "local_ui_key", None)
     if not x_api_key:
         raise HTTPException(status_code=401, detail="X-API-Key header is required")
     key_id = verify_and_record(x_api_key, request.url.path)
