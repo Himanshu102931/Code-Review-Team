@@ -5,6 +5,8 @@ test("dark controls, connection, pagination and question submission", async ({ p
     category: "lint", severity: "low", file: "app.py", line_start: i + 1, line_end: i + 1,
     evidence_snippet: "pass", explanation: "Example",
   }));
+  findings.push({...findings[0], file:"tests/test_demo.py", category:"security"});
+  findings[0] = {...findings[0], file:"tests/secret.py", category:"secret", severity:"high"};
   const telemetry = { latency_ms: 1, llm_calls: 0, cache_hit: false };
   await page.route("https://fonts.**/*", route => route.abort());
   await page.route("**/v1/sessions", route => route.fulfill({ json: { sessions: [] } }));
@@ -33,6 +35,12 @@ test("dark controls, connection, pagination and question submission", async ({ p
   await page.getByText("API connection").click();
   await page.getByText("Analyze \u2192").click();
   await expect(page.locator("article")).toHaveCount(25);
+  await expect(page.getByText("51 of 51")).toHaveCount(0);
+  await expect(page.getByText("25 of 51")).toBeVisible();
+  await expect(page.getByText(/secret.*test/i).first()).toBeVisible();
+  await page.getByLabel("Show tests").check();
+  await expect(page.getByText("25 of 52")).toBeVisible();
+  await page.getByLabel("Show tests").uncheck();
   await page.getByText("Show more").click();
   await expect(page.locator("article")).toHaveCount(50);
   await page.getByLabel("Filter by severity").selectOption("low");

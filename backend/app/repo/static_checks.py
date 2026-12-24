@@ -240,6 +240,8 @@ def _gitleaks(
             return
     ran.append("gitleaks")
     for record in records:
+        rule = str(record.get("RuleID", "rule"))
+        generic = rule.startswith("generic-")
         secret = str(record.get("Secret", ""))
         match = str(record.get("Match", ""))
         redactor.add(secret)
@@ -261,12 +263,18 @@ def _gitleaks(
             path=path,
             line_start=line,
             line_end=line_end,
-            severity=Severity.CRITICAL,
+            severity=Severity.MEDIUM if generic else Severity.CRITICAL,
             category="secret",
-            explanation=f"Potential secret detected by gitleaks ({record.get('RuleID', 'rule')}).",
+            explanation=(f"Secret candidate ({rule}). Verify whether this is a real credential."
+                         if generic else f"Potential secret detected by gitleaks ({rule})."),
         )
         if finding is not None:
             findings.append(finding)
+
+
+def _test_file(path: str) -> bool:
+    path = path.replace("\\", "/").lower()
+    return bool(re.search(r"(^|/)(tests?|__tests__)/|(^|/)test_|_test\\.py$|\\.(test|spec)\\.", path))
 
 
 def _python_tools(
@@ -316,6 +324,9 @@ def _python_tools(
     else:
         ran.append("bandit")
         for item in bandit.get("results", []):
+            rule = item.get("test_id")
+            if rule == "B101" and _test_file(item.get("filename", "")):
+                continue
             severity_name = str(item.get("issue_severity", "LOW")).upper()
             severity = (
                 Severity.HIGH
@@ -332,7 +343,7 @@ def _python_tools(
                 line_end=item.get("line_number", 1),
                 severity=severity,
                 category="security",
-                explanation=f"bandit: {item.get('issue_text', 'Security concern')}",
+                explanation=f"Bandit {rule}: {item.get('issue_text', 'Security concern')}",
             )
             if finding:
                 findings.append(finding)
@@ -539,6 +550,8 @@ def _read_cached_report(
         return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("version") != 2:
+            return None, None
         secret_lines = {
             relative: set(lines) for relative, lines in data.get("secret_lines", {}).items()
         }
@@ -617,11 +630,11 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
     skipped = secret_skipped + [reason for group in groups for reason in group[2]]
 
     findings.extend(index.findings)
-    if any(reason.startswith("tree-sitter: native parser") for reason in index.skipped):
-        skipped.extend(index.skipped)
-    else:
+    skipped.extend(index.skipped)
+    if index.parsed:
         ran.append("tree-sitter")
-        skipped.extend(index.skipped)
+    elif not index.skipped:
+        skipped.append("tree-sitter: no supported source files")
 
     # Final redaction pass over every finding, regardless of which scanner produced it.
     findings = [
@@ -642,6 +655,7 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
     report = StaticReport(findings, ran, skipped, redactor, index.symbols)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_data = {
+        "version": 2,
         "findings": [finding.model_dump(mode="json") for finding in findings],
         "scanners_ran": ran,
         "scanners_skipped": skipped,

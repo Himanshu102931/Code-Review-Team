@@ -37,6 +37,9 @@ def _zip_fixture() -> bytes:
 
 @pytest.fixture
 def isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    for provider in ("GEMINI", "GROQ", "OPENROUTER"):
+        monkeypatch.setenv(f"{provider}_API_KEY", "")
+    monkeypatch.setenv("OXLINT_ENABLED", "false")
     monkeypatch.setenv("API_KEY_DB", str(tmp_path / "api.db"))
     monkeypatch.setenv("REPO_CACHE_DIR", str(tmp_path / "repos"))
     monkeypatch.setenv("MAX_ZIP_MB", "1")
@@ -172,3 +175,25 @@ def test_api_health_auth_and_ingest_smoke(isolated_settings: None) -> None:
         assert no_provider.status_code == 503
         error = no_provider.json()["detail"]
         assert error["telemetry"]["llm_calls"] == 0
+
+def test_test_assert_filter_and_tsx(isolated_settings, monkeypatch):
+    from app.repo import static_checks
+
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for path in ["tests/demo.py", "main.py"]:
+            archive.writestr(path, "assert True")
+        archive.writestr("App.tsx", "<span>INDEX &amp; SCAN</span>")
+    repo = ingest_zip(data.getvalue())
+    assert index_repo(repo).parsed == 3
+    results = [{"filename": name, "test_id": rule} for name, rule in
+               [("tests/demo.py", "B101"), ("main.py", "B101"), ("tests/demo.py", "B102")]]
+    monkeypatch.setattr(static_checks, "_run_json",
+                        lambda name, *args, **kw: ({"results": results}, None)
+                        if name == "bandit" else (None, "mock"))
+    findings = []
+    static_checks._python_tools(repo, findings, SecretRedactor(), [], [])
+    assert [f.file for f in findings] == ["main.py", "tests/demo.py"]
+    monkeypatch.setattr("app.repo.indexer._parser", lambda lang: 1 / 0)
+    broken = index_repo(repo)
+    assert not broken.parsed and len(broken.skipped) == 2

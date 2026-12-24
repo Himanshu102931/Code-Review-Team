@@ -195,6 +195,7 @@ class RepoIndex:
     findings: list[Finding]
     skipped: list[str]
     symbols: dict[str, list[dict[str, object]]]
+    parsed: int = 0
 
 
 def detect_language(path: str | Path) -> str | None:
@@ -445,12 +446,28 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
     return findings
 
 
+def _parser(language: str):
+    # Ship the core grammars as wheels so an offline VM needs no runtime downloads.
+    if language in {"python", "javascript", "typescript", "tsx"}:
+        import tree_sitter_javascript
+        import tree_sitter_python
+        import tree_sitter_typescript
+        from tree_sitter import Language, Parser
+
+        grammar = {
+            "python": tree_sitter_python.language,
+            "javascript": tree_sitter_javascript.language,
+            "typescript": tree_sitter_typescript.language_typescript,
+            "tsx": tree_sitter_typescript.language_tsx,
+        }[language]
+        return Parser(Language(grammar()))
+    from tree_sitter_language_pack import Pack
+
+    return Pack.new().parser(language)
+
+
 def index_repo(repo: IngestedRepo) -> RepoIndex:
-    try:
-        from tree_sitter_language_pack import Pack
-    except ImportError:
-        return RepoIndex([], ["tree-sitter: native parser import failed (ImportError)"], {})
-    pack = Pack.new()
+    parsed = 0
     findings: list[Finding] = []
     max_findings = get_settings().max_static_findings
     skipped: list[str] = []
@@ -461,17 +478,26 @@ def index_repo(repo: IngestedRepo) -> RepoIndex:
         language = detect_language(path)
         if language is None:
             continue
+        if language not in parser_cache:
+            try:
+                parser_cache[language] = _parser(language)
+            except Exception as error:
+                skipped.append(f"tree-sitter: {language} unavailable ({type(error).__name__})")
+                parser_cache[language] = None
+        parser = parser_cache[language]
+        if parser is None:
+            continue
         try:
-            parser = parser_cache.setdefault(language, pack.parser(language))
             source = path.read_bytes()
             tree = parser.parse(source)
-        except (OSError, ValueError, RuntimeError) as error:
+        except Exception as error:
             skipped.append(f"tree-sitter:{relative}:{type(error).__name__}")
             continue
         if tree is None or tree.root_node.has_error:
             skipped.append(f"tree-sitter:syntax error in {relative}")
             continue
-        nodes = list(_walk(tree.root_node))
+        parsed += 1
+        nodes = _walk(tree.root_node)
         if len(findings) < max_findings:
             findings.extend(
                 _complexity_findings(relative, source, tree.root_node)[
@@ -494,7 +520,7 @@ def index_repo(repo: IngestedRepo) -> RepoIndex:
             )
         if file_symbols:
             symbols[relative] = file_symbols[:200]
-    return RepoIndex(findings, skipped, symbols)
+    return RepoIndex(findings, skipped, symbols, parsed)
 
 
 def search_repo(repo: IngestedRepo, query: str) -> tuple[list[str], bool]:

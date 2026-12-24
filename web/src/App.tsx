@@ -135,6 +135,10 @@ async function readApiPayload(response: Response): Promise<unknown> {
   }
 }
 
+function testFile(path: string) {
+  return /(^|\/)(tests?|__tests__)\/|(^|\/)test_|_test\.py$|\.(test|spec)\./i.test(path.replaceAll("\\", "/"));
+}
+
 function matchesFindingFilter(finding: Finding, filter: FindingFilter): boolean {
   if (filter === "all") return true;
   if (filter === "bugs") return finding.category === "bug";
@@ -236,6 +240,7 @@ export default function App() {
   const [dark, setDark] = useState(false);
   const [messages, setMessages] = useState<ChatEntry[]>([]);
   const [answer, setAnswer] = useState("");
+  const [showTests, setShowTests] = useState(false);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [findingFilter, setFindingFilter] = useState<FindingFilter>("all");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
@@ -495,7 +500,9 @@ export default function App() {
     }
   }
 
-  const visibleFindings = findings
+  const included = findings.filter(f => showTests || f.category === "secret" || !testFile(f.file));
+  const skipped = repo?.scanners_skipped ?? telemetry?.scanners_skipped ?? [];
+  const visibleFindings = included
     .filter((finding) => matchesFindingFilter(finding, findingFilter))
     .filter((finding) => severityFilter === "all" || finding.severity === severityFilter)
     .sort((left, right) => severityRank(left.severity) - severityRank(right.severity));
@@ -566,15 +573,17 @@ export default function App() {
           <div><span className="strip-label">SCAN</span><strong>{repo.cache_hit ? "Cached" : "Complete"}</strong></div>
         </section>
 
-        <div className="pipeline"><span className={step.includes("Ingest") ? "pipeline-active" : ""}>01 · INGEST</span><b /> <span className={step.toLowerCase().includes("evidence") ? "pipeline-active" : ""}>02 · INDEX & SCAN</span><b /> <span className={busy ? "pipeline-active" : ""}>03 · AGENT REVIEW</span>{step && <small>{step}</small>}</div>
+        <div className="pipeline"><span className={step.includes("Ingest") ? "pipeline-active" : ""}>01 · INGEST</span><b /> <span className={step.toLowerCase().includes("evidence") ? "pipeline-active" : ""}>02 · INDEX &amp; SCAN</span><b /> <span className={busy ? "pipeline-active" : ""}>03 · AGENT REVIEW</span>{step && <small>{step}</small>}</div>
         </>}
 
         <section className="workbench">
           <aside className="findings-panel">
             <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div><span className="count">{Math.min(shown, visibleFindings.length)} of {visibleFindings.length}</span></div>
+            {skipped.length > 0 && <details><summary>Skipped checks ({skipped.length})</summary>
+              <ul>{skipped.map((reason, i) => <li key={i}>{reason}</li>)}</ul></details>}
             <nav className="finding-filters" aria-label="Filter findings">
               {findingFilters.map((filter) => {
-                const count = findings.filter((finding) => matchesFindingFilter(finding, filter.id)).length;
+                const count = included.filter((finding) => matchesFindingFilter(finding, filter.id)).length;
                 return <button key={filter.id} type="button" className={findingFilter === filter.id ? "finding-filter active" : "finding-filter"} aria-pressed={findingFilter === filter.id} onClick={() => { setFindingFilter(filter.id); setShown(25); }}>{filter.label}<span>{count}</span></button>;
               })}
             </nav>
@@ -583,10 +592,11 @@ export default function App() {
                 {severityFilters.map((filter) => <option key={filter.id} value={filter.id}>{filter.label}</option>)}
               </select>
             </label>
+            <label className="severity-select"><input type="checkbox" checked={showTests} onChange={e => { setShowTests(e.target.checked); setShown(25); }} />Show tests</label>
             <div className="findings-list">
               {visibleFindings.length ? visibleFindings.slice(0, shown).map((finding, index) => (
                 <article className="finding" key={`${finding.file}:${finding.line_start}:${index}`}>
-                  <div className="finding-top"><span className={`severity ${finding.severity}`}>{finding.severity}</span><span className="category">{finding.category}</span></div>
+                  <div className="finding-top"><span className={`severity ${finding.severity}`}>{finding.severity}</span><span className="category">{finding.category}{["complexity", "maintainability", "lint"].includes(finding.category) && " advisory"}{testFile(finding.file) && " · test"}</span></div>
                   <a className="file-cite" href={`#finding-${index}`}>{finding.file}:{finding.line_start}{finding.line_end !== finding.line_start ? `–${finding.line_end}` : ""}</a>
                   <p>{finding.explanation}</p>
                   <pre id={`finding-${index}`}><code>{finding.evidence_snippet}</code></pre>
