@@ -1,3 +1,10 @@
+# Keep the health probe local, independent of public DNS and certificate issuance.
+http://:8081 {
+    bind 127.0.0.1
+    root * /srv
+    file_server
+}
+
 {$DOMAIN} {
     handle /v1/* {
         request_body {

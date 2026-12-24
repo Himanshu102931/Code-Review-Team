@@ -21,9 +21,10 @@ services:
     build: ./web
     mem_limit: 96m
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:2019/config/apps/http/servers/"]
+      test: ["CMD", "wget", "-O", "/dev/null", "http://127.0.0.1:8081/"]
       interval: 30s
       timeout: 5s
+      start_period: 15s
       retries: 3
     environment:
       DOMAIN: ${DOMAIN}

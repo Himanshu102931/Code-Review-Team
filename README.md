@@ -72,7 +72,8 @@ still share the API container, so use a trusted audience until this is in place.
    32 MiB source budget and 2 MiB per file. A busy worker returns 503 with
    Retry-After. Git clone disk use is sampled, so also set a host disk quota.
 2. Check `docker compose ps`, `/v1/health` and `/v1/ready`. Caddy health
-   checks the local admin endpoint. Readiness covers storage and reports
+   checks that the built homepage loads on its loopback-only listener.
+   Readiness covers storage and reports
    scanner and server-key availability. Neither check contacts an AI provider.
 3. Verify the public HTTPS certificate, homepage and `/v1/ready` through the
    same hostname. Use Check connection with a separate revocable test key.

@@ -9,13 +9,21 @@ jobs:
     env:
       DOMAIN: ":80"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Start disposable stack without provider keys
         run: |
           touch backend/.env
           docker compose up --build --wait --wait-timeout 120
       - name: Check the web proxy and authenticated fixture ingestion
         run: docker compose exec -T api /app/.venv/bin/python - < backend/tests/compose_smoke.py
+      - name: Diagnose failed services
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 60 web
+          for container in $(docker compose ps -aq); do
+            docker inspect --format '{{.Name}} {{json .State.Health}}' "$container"
+          done
       - name: Stop stack
         if: always()
         run: docker compose down --volumes
