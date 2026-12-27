@@ -140,7 +140,7 @@ function readConnectionSettings(): ConnectionSettings & { saved: boolean } {
 }
 
 function apiFetch(url: string, options: RequestInit) {
-  return fetch(url, { ...options, redirect: "error" });
+  return fetch(url, { ...options, credentials: "include", redirect: "error" });
 }
 
 async function readApiPayload(response: Response): Promise<unknown> {
@@ -292,6 +292,29 @@ export default function App() {
   const [connectionSaved, setConnectionSaved] = useState(() => readConnectionSettings().saved);
   const trustedOrigin = useRef(localUI ? localOrigin : window.location.origin);
   const automaticLogin = localUI && apiBase === localOrigin && !apiKey.trim();
+  const [guestMode, setGuestMode] = useState(false);
+  const [guestChecked, setGuestChecked] = useState(false);
+  const advanced = guestMode && !apiKey.trim();
+
+  useEffect(() => {
+    if (automaticLogin || apiKey.trim()) {
+      setGuestMode(false);
+      return;
+    }
+    if (guestChecked) return;
+    let cancelled = false;
+    apiFetch(`${apiBase.replace(/\/$/, "")}/v1/guest/session`, {
+      method: "POST",
+      signal: AbortSignal.timeout(5000),
+    }).then(async (response) => {
+      if (cancelled || !response.ok) return;
+      const payload = await response.json().catch(() => null);
+      if ((payload as { guest?: boolean } | null)?.guest === true) setGuestMode(true);
+    }).catch(() => undefined).finally(() => {
+      if (!cancelled) setGuestChecked(true);
+    });
+    return () => { cancelled = true; };
+  }, [apiBase, apiKey, automaticLogin, guestChecked]);
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -333,8 +356,14 @@ export default function App() {
 
   const headers = (review = false) => {
     backendOrigin();
-    if (!automaticLogin && !apiKey.trim()) throw new Error("Enter your service API key to continue.");
-    const value: Record<string, string> = automaticLogin ? { "X-Local-UI": "1" } : { "X-API-Key": apiKey.trim() };
+    const value: Record<string, string> = {};
+    if (!guestMode) {
+      if (automaticLogin) value["X-Local-UI"] = "1";
+      else {
+        if (!apiKey.trim()) throw new Error("Enter your service API key to continue.");
+        value["X-API-Key"] = apiKey.trim();
+      }
+    }
     if (review && providerKey.trim()) {
       if (!provider) throw new Error("Choose a provider for the provider key.");
       value["X-Provider"] = provider;
@@ -375,7 +404,11 @@ export default function App() {
       const payload = await readApiPayload(response);
       if (!response.ok) throw new Error(getErrorMessage(payload));
       if (!Array.isArray((payload as { sessions?: unknown }).sessions)) throw new Error("Unexpected API response.");
-      setConnectionStatus(automaticLogin ? "Local connection verified. AI provider not tested." : "Service key accepted. AI provider not tested.");
+      setConnectionStatus(advanced
+        ? "Guest access active. The server provider is used for AI answers."
+        : automaticLogin
+          ? "Local connection verified. AI provider not tested."
+          : "Service key accepted. AI provider not tested.");
     } catch (caught) {
       setConnectionStatus(requestErrorMessage(caught, "Connection check failed.", apiBase));
     } finally {
@@ -689,15 +722,27 @@ export default function App() {
           <span>Code Review Team</span>
         </a>
         <div className="connection-menu" ref={settingsMenu}>
-          <button type="button" className="connection-menu-toggle" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}>API connection</button>
-          {settingsOpen && <div className="connection-panel" ref={settingsPanel} role="dialog" aria-label="API connection settings">
-            <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); setApiKey(""); setProviderKey(""); markConnectionChanged(); }} /></label>
-            <label>Service API key<input placeholder={automaticLogin ? "Automatic on this computer" : ""} type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
-            <div className="provider-row">
-              <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); setProviderKey(""); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
-              <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
-            </div>
-            {automaticLogin ? <p>VS Code handles local sign-in. Keep Server key to use the configured provider.</p> : <p>Your service key unlocks scans and saved sessions. Ask the server owner for one. For local setup, run <code>uv run python scripts/create_api_key.py create --label local</code> in backend. A provider key is only needed for AI when the server has none.</p>}
+          <button type="button" className="connection-menu-toggle" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}>{advanced ? "Advanced settings" : "API connection"}</button>
+          {settingsOpen && <div className="connection-panel" ref={settingsPanel} role="dialog" aria-label={advanced ? "Advanced settings" : "API connection settings"}>
+            {advanced ? <>
+              <p>Guest access is active. The server provider is used for AI answers; provider keys are optional.</p>
+              <div className="provider-row">
+                <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); setProviderKey(""); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
+                <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
+              </div>
+              <details><summary>Use a service API key</summary>
+                <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); setApiKey(""); setProviderKey(""); markConnectionChanged(); }} /></label>
+                <label>Service API key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
+              </details>
+            </> : <>
+              <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); setApiKey(""); setProviderKey(""); markConnectionChanged(); }} /></label>
+              <label>Service API key<input placeholder={automaticLogin ? "Automatic on this computer" : ""} type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
+              <div className="provider-row">
+                <label>Provider<select value={provider} onChange={(event) => { setProvider(event.target.value); setProviderKey(""); markConnectionChanged(); }}><option value="">Server key</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
+                <label>{provider ? `${provider === "gemini" ? "Gemini" : provider === "groq" ? "Groq" : "OpenRouter"} API key` : "Provider API key"}<input type="password" autoComplete="off" value={providerKey} onChange={(event) => { setProviderKey(event.target.value); markConnectionChanged(); }} /></label>
+              </div>
+              {automaticLogin ? <p>VS Code handles local sign-in. Keep Server key to use the configured provider.</p> : <p>Your service key unlocks scans and saved sessions. Ask the server owner for one. For local setup, run <code>uv run python scripts/create_api_key.py create --label local</code> in backend. A provider key is only needed for AI when the server has none.</p>}
+            </>}
             <label><input type="checkbox" checked={remember} onChange={e => { setRemember(e.target.checked); markConnectionChanged(); }} /> Remember keys in this tab after reload</label>
             <div className="connection-save-row">
               <button type="button" className="connection-save" disabled={checking} onClick={checkConnection}>{checking ? "Checking…" : "Check connection"}</button>

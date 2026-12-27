@@ -1,5 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 
+test.beforeEach(async ({ page }) => {
+  await page.route("**/v1/guest/session", route =>
+    route.fulfill({ status: 404, json: { detail: "Guest access is disabled" } }));
+});
+
 async function connect(page: Page, key = "synthetic") {
   await page.getByText("API connection").click();
   await page.getByLabel("Service API key").fill(key);
@@ -578,4 +583,128 @@ test("saved README answers restore their source label and Search the code action
   expect(requests[1]).toMatchObject({
     query: question, depth: "in_depth", session_id: "saved-quick",
   });
+});
+
+test("guest analyzes and asks without entering credentials", async ({ page }) => {
+  const telemetry = { latency_ms: 1, llm_calls: 1, cache_hit: false };
+  const question = "What does this project implement?";
+  const answer = "A queue service backed by the README.";
+  const overview = "A local overview from the README of this repository.";
+  const headers: Record<string, string>[] = [];
+  await page.route("https://fonts.**/*", route => route.abort());
+  await page.route("**/v1/guest/session", route => route.fulfill({
+    json: { guest: true },
+    headers: { "set-cookie": "crt_guest=synthetic-guest-cookie; HttpOnly; Path=/; SameSite=Lax" },
+  }));
+  await page.route("**/v1/repos/ingest", route => {
+    headers.push(route.request().headers());
+    return route.fulfill({ json: {
+      repo_id: "fixture", commit_sha: "0123456789", file_count: 2, languages: ["python"],
+      overview, static_findings: [], scanners_ran: ["gitleaks"], scanners_skipped: [], telemetry,
+    } });
+  });
+  await page.route("**/v1/agent/ask", route => {
+    headers.push(route.request().headers());
+    return route.fulfill({ contentType: "text/event-stream", body: "event: result\ndata: " + JSON.stringify({
+      answer, findings: [], telemetry, session_id: "guest-session", answer_source: "readme",
+    }) + "\n\n" });
+  });
+  await page.route("**/v1/sessions", route => route.fulfill({ json: { sessions: [] } }));
+
+  await page.goto("/");
+  await expect.poll(async () =>
+    (await page.context().cookies()).some(c => c.name === "crt_guest" && c.value === "synthetic-guest-cookie")
+  ).toBe(true);
+  await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+  await page.getByText("Analyze \u2192").click();
+  await expect(page.getByText(overview)).toBeVisible();
+  await page.getByLabel("Ask about this repository").fill(question);
+  await page.getByLabel("Ask about this repository").press("Enter");
+  await expect(page.getByText(answer, { exact: true })).toBeVisible();
+  await expect(page.getByText("From README \u00b7 not checked against code")).toBeVisible();
+  expect(headers.length).toBe(2);
+  for (const sent of headers) {
+    expect(sent["cookie"]).toContain("crt_guest=synthetic-guest-cookie");
+    expect(sent["x-api-key"]).toBeUndefined();
+  }
+  expect(await page.evaluate(() => [sessionStorage.length, localStorage.length])).toEqual([0, 0]);
+
+  await page.getByRole("button", { name: "Advanced settings" }).click();
+  await expect(page.locator(".connection-panel select").first()).toBeVisible();
+  await expect(page.getByText("Use a service API key", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Backend API address")).toBeHidden();
+  await page.getByText("Use a service API key", { exact: true }).click();
+  await expect(page.getByLabel("Backend API address")).toBeVisible();
+  await expect(page.getByLabel("Service API key")).toBeVisible();
+  await page.getByRole("button", { name: "Check connection" }).click();
+  await expect(page.getByText("Guest access active. The server provider is used for AI answers.")).toBeVisible();
+});
+
+test("two browser contexts keep independent guest session ownership", async ({ browser }) => {
+  const telemetry = { latency_ms: 1, llm_calls: 0, cache_hit: false };
+  const owned = new Map<string, { id: string; repo_id: string; title: string; created_at: number; updated_at: number; message_count: number }[]>();
+  const ownerOf = (cookie: string) => cookie.match(/crt_guest=([^;]+)/)?.[1] ?? "";
+  const guestContext = async (name: string) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.route("https://fonts.**/*", route => route.abort());
+    await page.route("**/v1/guest/session", route => route.fulfill({
+      json: { guest: true },
+      headers: { "set-cookie": `crt_guest=guest-${name}; HttpOnly; Path=/; SameSite=Lax` },
+    }));
+    await page.route("**/v1/repos/ingest", route => route.fulfill({ json: {
+      repo_id: `repo-${name}`, commit_sha: "0123456789", file_count: 1, languages: ["python"],
+      overview: "Overview", static_findings: [], scanners_ran: [], scanners_skipped: [], telemetry,
+    } }));
+    await page.route("**/v1/agent/ask", route => {
+      const owner = ownerOf(route.request().headers()["cookie"] ?? "");
+      const history = owned.get(owner) ?? [];
+      history.push({ id: `session-${owner}`, repo_id: `repo-${owner}`, title: "Private question",
+        created_at: 1, updated_at: 1, message_count: 2 });
+      owned.set(owner, history);
+      return route.fulfill({ contentType: "text/event-stream", body: "event: result\ndata: " + JSON.stringify({
+        answer: "Private answer", findings: [], telemetry, session_id: `session-${owner}`,
+      }) + "\n\n" });
+    });
+    await page.route("**/v1/sessions", route => route.fulfill({
+      json: { sessions: owned.get(ownerOf(route.request().headers()["cookie"] ?? "")) ?? [] },
+    }));
+    await page.route("**/v1/sessions/*/messages", route => {
+      const owner = ownerOf(route.request().headers()["cookie"] ?? "");
+      const id = route.request().url().split("/v1/sessions/")[1].split("/")[0];
+      if (id !== `session-${owner}`) return route.fulfill({ status: 404, json: { detail: "Session not found" } });
+      return route.fulfill({ json: {
+        source_available: true, scan_available: false, session_id: id,
+        messages: [{ role: "assistant", content: "Private answer", created_at: 1, answer_source: "code", findings: [] }],
+      } });
+    });
+    return { context, page };
+  };
+
+  const alice = await guestContext("alice");
+  const bob = await guestContext("bob");
+  try {
+    for (const { page, context } of [alice, bob]) {
+      await page.goto("/");
+      await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+      await page.getByText("Analyze \u2192").click();
+      await page.getByLabel("Ask about this repository").fill("What does this do?");
+      await page.getByLabel("Ask about this repository").press("Enter");
+      await expect(page.getByText("Private answer", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Sessions" }).click();
+      await expect(page.locator(".history-item")).toHaveCount(1);
+      await expect(page.locator(".history-item")).toHaveText(/Private question/);
+      expect(await context.cookies()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: "crt_guest", httpOnly: true, sameSite: "Lax" }),
+      ]));
+    }
+    expect((await alice.context.cookies()).find(c => c.name === "crt_guest")?.value).toBe("guest-alice");
+    expect((await bob.context.cookies()).find(c => c.name === "crt_guest")?.value).toBe("guest-bob");
+    const forbidden = await bob.page.evaluate(async () =>
+      (await fetch("/v1/sessions/session-guest-alice/messages")).status);
+    expect(forbidden).toBe(404);
+  } finally {
+    await alice.context.close();
+    await bob.context.close();
+  }
 });

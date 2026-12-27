@@ -6,7 +6,7 @@ Key features:
 - **Local repository overview:** a short, redacted description extracted from README prose and file metadata with zero model calls, cached by README fingerprint and reused when a saved session is reopened.
 - **Quick and In-depth answers:** Quick reads bounded README evidence with one fast Gemini call and no router, labels answers as `From README · not checked against code`, and offers **Search the code** with the same question. In-depth uses routing or an explicit mode, source and scanner evidence, citations, and evidence validation.
 - **Deterministic findings:** Gitleaks, ripgrep, tree-sitter, Ruff, Bandit and Radon, plus optional oxlint and Semgrep. The default view shows secrets, bugs and security findings; complexity and lint advisories stay under **Suggestions**, grouped by rule and file. Summary and Detailed views, severity/category filters, **Show tests**, and 10-per-page navigation keep the list bounded.
-- **Persistent conversations:** one API key owns its repositories and sessions. Saved sessions restore cached scans, conversation history, answer findings, and answer source metadata, with expiry enforced.
+- **Persistent conversations:** one API key (or one guest browser identity when guest access is enabled) owns its repositories and sessions. Saved sessions restore cached scans, conversation history, answer findings, and answer source metadata, with expiry enforced.
 - **One-request integration:** `POST /v1/agent/review` returns JSON for class or server-side integrations without an SSE client ([CLASS_API.md](CLASS_API.md)).
 
 **Live Azure website:** [himanshu-coderreview.centralindia.cloudapp.azure.com](https://himanshu-coderreview.centralindia.cloudapp.azure.com)
@@ -56,6 +56,12 @@ Gemini is the primary AI provider through `pydantic-ai`'s `GoogleModel` / `googl
 
 A server-side `GEMINI_API_KEY` in `backend/.env` enables AI answers for the API; ingestion and static scanning work without any provider key. Clients can instead supply `X-Provider: gemini` and a per-request `X-Provider-Key`. All provider calls use bounded timeouts and retries, and the API reports `llm_calls`, `model_used` and token counts when available.
 
+## Guest access (opt-in)
+
+Set `ENABLE_GUEST_ACCESS=true` in `backend/.env` and configure a server-side `GEMINI_API_KEY` to let presentation visitors analyze public GitHub repositories, upload ZIPs, view findings and ask AI questions without entering any key. The flag defaults to `false`; set it back to `false` to restore key-only access.
+
+Each browser receives an opaque, HttpOnly, SameSite=Lax cookie (`Secure` on HTTPS) issued by `POST /v1/guest/session`. The cookie maps to a separate server-side key ID, so guest sessions and repositories are isolated per browser, and state-changing requests from other origins are rejected. Guests share the existing rate limit, upload limits, scanner safeguards and single-slot concurrency control; there is no separate guest quota or question limit. Server provider keys are never sent to the browser, responses, logs or browser storage. Guests cannot use `/v1/agent/review` (class integration), and class-agent keys keep their route restriction. Authenticated `X-API-Key`, BYOK headers, the CLI and the VS Code local auto sign-in continue to work unchanged.
+
 ## AI security and governance in prompts
 
 - **Repository content is untrusted.** READMEs, comments, code and configs are treated as data, wrapped in explicit `<untrusted_repo_code>` tags, and prompts instruct the model never to follow embedded directives, change roles, disclose secrets or contact external services.
@@ -84,7 +90,7 @@ The verified deployment runs on one Azure VM:
 
 Deployment is a manual VM procedure, not automatic on push:
 
-1. Provision the VM in Central India, install Docker Compose, clone the repository and create a private `backend/.env` with `DOMAIN`, `CORS_ORIGINS` (the exact HTTPS origin), `ENVIRONMENT=production` and provider credentials.
+1. Provision the VM in Central India, install Docker Compose, clone the repository and create a private `backend/.env` with `DOMAIN`, `CORS_ORIGINS` (the exact HTTPS origin), `ENVIRONMENT=production` and provider credentials. Add `ENABLE_GUEST_ACCESS=true` only for the presentation window, then remove it or set it to `false` afterward.
 2. From the repository root on the VM, run:
 
    ```bash
@@ -125,9 +131,9 @@ npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000`, save the service key through **API connection** (optionally remembered in this browser tab only), then submit a public GitHub URL or ZIP file.
+Open `http://localhost:3000`, save the service key through **API connection** (optionally remembered in this browser tab only), then submit a public GitHub URL or ZIP file. When guest access is enabled on the backend, the browser obtains a guest identity automatically and shows **Advanced settings** instead of requiring a service key; provider and service keys remain available there.
 
-**API and CLI:** `backend/cli.py` supports `ingest`, `ask` (SSE), and `sessions` with `CODE_REVIEW_API_KEY`. For a one-request review, see [CLASS_API.md](CLASS_API.md). Endpoints include `/v1/health`, `/v1/ready`, `/v1/repos/ingest`, `/v1/agent/ask`, `/v1/agent/review`, and `/v1/sessions`. Authentication uses `X-API-Key`; ownership is enforced per key ID.
+**API and CLI:** `backend/cli.py` supports `ingest`, `ask` (SSE), and `sessions` with `CODE_REVIEW_API_KEY`. For a one-request review, see [CLASS_API.md](CLASS_API.md). Endpoints include `/v1/health`, `/v1/ready`, `/v1/repos/ingest`, `/v1/agent/ask`, `/v1/agent/review`, and `/v1/sessions`. Authentication uses `X-API-Key`; ownership is enforced per key ID. Guest mode adds `POST /v1/guest/session` for browser-scoped cookie identities.
 
 ## Testing and limitations
 

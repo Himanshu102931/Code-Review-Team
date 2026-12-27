@@ -11,6 +11,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelConnectionError,
@@ -18,13 +19,20 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
 )
 from sse_starlette import EventSourceResponse
-from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app import store
 from app.agents.models import resolve_model_plan
 from app.agents.team import REVIEW_GRAPH, HistoryEntry, ReviewInput
-from app.auth import AuthContext, authenticate
+from app.auth import (
+    GUEST_COOKIE,
+    AuthContext,
+    authenticate,
+    guest_cookie_secure,
+    guest_origin_allowed,
+    issue_guest_key,
+    verify_and_record,
+)
 from app.config import get_settings
 from app.repo.loader import (
     IngestedRepo,
@@ -94,7 +102,7 @@ app.add_middleware(WorkLimit)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "X-API-Key", "X-Local-UI", "X-Provider-Key", "X-Provider"],
 )
@@ -105,6 +113,36 @@ app.include_router(sessions_router)
 async def health() -> dict[str, str]:
     """Liveness probe: the process is up and serving."""
     return {"status": "ok"}
+
+
+@app.post("/v1/guest/session")
+def guest_session(request: Request) -> JSONResponse:
+    """Issue or reuse a browser-scoped guest identity cookie when guest access is enabled."""
+    settings = get_settings()
+    if not settings.enable_guest_access:
+        raise HTTPException(status_code=404, detail="Guest access is disabled")
+    if not guest_origin_allowed(request):
+        raise HTTPException(status_code=403, detail="Cross-site guest request rejected")
+    token = request.cookies.get(GUEST_COOKIE)
+    if token:
+        try:
+            verify_and_record(token, request.url.path, guest_only=True)
+        except HTTPException as error:
+            if error.status_code != 401:
+                raise
+        else:
+            return JSONResponse({"guest": True})
+    _, raw_key = issue_guest_key()
+    response = JSONResponse({"guest": True})
+    response.set_cookie(
+        GUEST_COOKIE,
+        raw_key,
+        httponly=True,
+        samesite="lax",
+        secure=guest_cookie_secure(request),
+        path="/",
+    )
+    return response
 
 
 @app.get("/v1/ready")

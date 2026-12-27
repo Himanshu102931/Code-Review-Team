@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     rate_limit_requests: int = Field(default=60, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1)
     cors_origins: str = "http://localhost:3000"
+    enable_guest_access: bool = False
     # Conversation persistence
     max_sessions_per_key: int = Field(default=50, ge=1, le=1000)
     max_messages_per_session: int = Field(default=200, ge=2, le=10000)
