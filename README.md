@@ -1,26 +1,111 @@
 # Code Review Team
 
-Code Review Team is a repository analysis service with a FastAPI backend and a React + TypeScript web client. The current implementation supports ZIP and public GitHub repository ingestion, deterministic static checks, repository questions and reviews over an authenticated API, and persistent conversation sessions.
+Code Review Team is a read-only repository analysis service with a FastAPI backend and a React + TypeScript web workbench. It ingests public GitHub repositories or ZIP uploads, generates a local repository overview, runs deterministic static checks, and answers questions with evidence grounded in documentation or source code.
 
-## Run locally in VS Code
+Key features:
+- **Local repository overview:** a short, redacted description extracted from README prose and file metadata with zero model calls, cached by README fingerprint and reused when a saved session is reopened.
+- **Quick and In-depth answers:** Quick reads bounded README evidence with one fast Gemini call and no router, labels answers as `From README · not checked against code`, and offers **Search the code** with the same question. In-depth uses routing or an explicit mode, source and scanner evidence, citations, and evidence validation.
+- **Deterministic findings:** Gitleaks, ripgrep, tree-sitter, Ruff, Bandit and Radon, plus optional oxlint and Semgrep. The default view shows secrets, bugs and security findings; complexity and lint advisories stay under **Suggestions**, grouped by rule and file. Summary and Detailed views, severity/category filters, **Show tests**, and 10-per-page navigation keep the list bounded.
+- **Persistent conversations:** one API key owns its repositories and sessions. Saved sessions restore cached scans, conversation history, answer findings, and answer source metadata, with expiry enforced.
+- **One-request integration:** `POST /v1/agent/review` returns JSON for class or server-side integrations without an SSE client ([CLASS_API.md](CLASS_API.md)).
 
-Open the repository root. Install Python 3.12, uv, Node 22+, Git, ripgrep and Gitleaks.
-Run `npm --prefix web ci` once. If necessary, create `backend/.env` from the example
-and configure Gemini privately. Never overwrite an existing configuration.
-Press **Ctrl+Shift+B** and open [localhost:3001](http://localhost:3001).
-Use **Tasks → Terminate Task** to stop both tasks. The development launcher
-authenticates the local browser automatically on port 8001. The credential rotates
-on restart and stays inside Python. Use this mode only on a trusted personal computer.
-The normal API and public site still require service keys.
+**Live Azure website:** [himanshu-coderreview.centralindia.cloudapp.azure.com](https://himanshu-coderreview.centralindia.cloudapp.azure.com)
 
-## Class integration
+## Repository overview and answer workflows
 
-Use the [one-request JSON API](CLASS_API.md) from the integration server.
-A class key grants access only to the review route. Keep it out of browser code.
+After ingestion, the left panel shows the repository strip, a short **Repository overview** built locally from README prose (purpose and core features, without badges, install commands or navigation links). If the README is missing or uninformative, the overview falls back to factual metadata, manifest descriptions, top-level entries, entry points and scanner/workflow presence. Critical findings and skipped checks remain visible next to the overview.
 
-## Backend quick start
+**View findings** opens two views:
 
-Requirements: Python 3.12 and [uv](https://docs.astral.sh/uv/).
+- **Summary:** a plain-language breakdown of the actual scanner findings and severities, with no extra model call.
+- **Detailed findings:** file locations, severity, explanations and evidence, with category and severity filters, **Show tests**, and Previous/Next pagination (10 findings per page, filtered before pagination).
+
+The answer panel defaults to **Quick · README** for a fast first response from documentation. General questions that the README cannot answer stay honest and offer **Search the code**, which repeats the exact question using **In-depth · Code**. Explicit bug, security, complexity, performance or full-review requests go straight to code and scanner evidence regardless of the depth setting. Press Enter to send and Shift+Enter for a new line; suggested questions submit once directly through the normal review path.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Browser[React + TypeScript web client<br/>light / dark workbench] -->|HTTPS| Caddy
+  subgraph vm["Azure VM: code-review-rm · Central India · Standard_B2ats_v2 (2 vCPUs)"]
+    Caddy[web container · Caddy 2 · 96 MB limit<br/>static site + /v1/* reverse proxy]
+    API[api container · FastAPI · 600 MB limit<br/>ingestion, static checks, agent team]
+    Scanners[Gitleaks · ripgrep · Ruff<br/>Bandit · Radon · tree-sitter]
+    DB[(SQLite volume: data<br/>keys, ownership, sessions)]
+    Cache[(Cache volume: repos<br/>source files, reports, overviews)]
+    Caddy -->|/v1/* · 54 MB body cap| API
+    API --> Scanners
+    API --> DB
+    API --> Cache
+  end
+  API -->|redacted evidence| Gemini[Gemini API]
+  GitHub[Public GitHub repository] -->|git clone, bounded| API
+  ZIP[ZIP upload] -->|bounded multipart| API
+```
+
+## Technology stack
+
+- **Backend:** Python 3.12, FastAPI, Uvicorn, Pydantic / pydantic-settings, pydantic-ai and pydantic-graph, SQLite (WAL), SSE via sse-starlette.
+- **Analysis:** Gitleaks 8.24.3, ripgrep, Ruff, Bandit, Radon, tree-sitter-language-pack (offline Python, JavaScript, TypeScript and TSX grammars); optional preinstalled oxlint and Semgrep with a trusted local rules file.
+- **Frontend:** React 19, TypeScript, Vite, react-markdown, Playwright for browser tests.
+- **Deployment:** Docker Compose, Caddy 2 HTTPS, GitHub Actions.
+
+## Gemini API integration
+
+Gemini is the primary AI provider through `pydantic-ai`'s `GoogleModel` / `google-genai` backend. Model IDs are read from environment variables defined in `backend/app/config.py` (`GEMINI_PRIMARY_MODEL`, `GEMINI_ROUTER_MODEL`, `GEMINI_FALLBACK_MODEL`); no model ID is hardcoded in agent code. Quick answers use only the configured fast router model with a single generation request and no router call. In-depth answers use the router unless an explicit mode is selected, then a primary specialist model with a fallback model. Groq and OpenRouter are optional OpenAI-compatible alternatives.
+
+A server-side `GEMINI_API_KEY` in `backend/.env` enables AI answers for the API; ingestion and static scanning work without any provider key. Clients can instead supply `X-Provider: gemini` and a per-request `X-Provider-Key`. All provider calls use bounded timeouts and retries, and the API reports `llm_calls`, `model_used` and token counts when available.
+
+## AI security and governance in prompts
+
+- **Repository content is untrusted.** READMEs, comments, code and configs are treated as data, wrapped in explicit `<untrusted_repo_code>` tags, and prompts instruct the model never to follow embedded directives, change roles, disclose secrets or contact external services.
+- **Secrets are masked before prompts.** Gitleaks runs before any model call; `SecretRedactor` masks matched secret lines, key assignments, bearer tokens, access tokens and private keys in evidence, answers, findings and the local overview.
+- **Path and resource sandboxing.** Ingestion uses `Path.resolve()` checks inside the repository root, rejects symlinks, and caps ZIP size (50 MB), file count (2,000), per-file size, total source bytes and search output lines.
+- **Evidence discipline.** Prompts forbid claims about unexecuted code or unperformed checks. In-depth findings must cite exact file/line/evidence slices that pass citation validation, and incomplete scanner coverage is disclosed in `scanners_skipped` and the UI.
+- **Current boundary.** Scanner subprocesses still run inside the API container rather than a separate sandboxed worker; use a trusted audience until isolation is added. No code from a submitted repository is executed.
+
+## Azure resource management and allocation
+
+The verified deployment runs on one Azure VM:
+
+| Resource | Verified value |
+|---|---|
+| VM | `code-review-rm` |
+| Region | Central India |
+| Size | `Standard_B2ats_v2` (2 vCPUs) |
+| API container memory limit | 600 MB (`mem_limit: 600m` in Docker Compose) |
+| Web / Caddy container memory limit | 96 MB (`mem_limit: 96m`) |
+| Public ingress | Ports 80 and 443 via Caddy HTTPS |
+| Persistent volumes | `data` (SQLite database), `cache` (repositories), `caddy` (certificates) |
+
+`MAX_REPO_BYTES=33554432` (32 MiB) is set for the API container in `docker-compose.yml`, and Caddy allows a 54 MB request body including multipart framing. One Uvicorn process shares the SQLite database and repository cache; a busy worker returns `503` with `Retry-After: 5`. Restrict SSH to administrator addresses in the Azure network security group, keep `backend/.env` private, and configure Azure cost alerts and disk monitoring.
+
+## Azure deployment and integration
+
+Deployment is a manual VM procedure, not automatic on push:
+
+1. Provision the VM in Central India, install Docker Compose, clone the repository and create a private `backend/.env` with `DOMAIN`, `CORS_ORIGINS` (the exact HTTPS origin), `ENVIRONMENT=production` and provider credentials.
+2. From the repository root on the VM, run:
+
+   ```bash
+   CRT_REVISION="$(git rev-parse HEAD)" docker compose up -d --build --wait
+   ```
+
+3. Check `docker compose ps`, `/v1/health` and `/v1/ready`. `CRT_REVISION`, database writability, repository cache and scanner availability are reported by readiness; neither probe calls an AI provider.
+4. For server-side class integration, issue a route-scoped key with `scripts/create_api_key.py create --label class-agent:integration` and post to `https://himanshu-coderreview.centralindia.cloudapp.azure.com/v1/agent/review` as described in [CLASS_API.md](CLASS_API.md).
+
+## GitHub Actions and Azure verification
+
+- **Verify Azure deployment** (`.github/workflows/azure-check.yml`, manual `workflow_dispatch`): checks the deployed homepage and favicon, requires `/v1/ready` to report the same revision as `$GITHUB_SHA` with Gitleaks available and a server key configured, and checks that an unauthenticated `/v1/agent/review` request returns 401. No paid model call is made.
+- **Compose smoke test** (`.github/workflows/compose-smoke.yml`, push, pull request and manual): builds the disposable Compose stack without provider keys and runs `backend/tests/compose_smoke.py` against the web proxy and authenticated fixture ingestion. It does not validate Azure TLS or provider behavior.
+
+## Local installation and API usage
+
+Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), Node 22+, Git, ripgrep and Gitleaks.
+
+**VS Code:** open the repository root, run `npm --prefix web ci` once, create `backend/.env` from `backend/.env.example` if needed, then press **Ctrl+Shift+B** and open [localhost:3001](http://localhost:3001). The development launcher authenticates the local browser on port 8001 with a rotating in-memory key for trusted personal machines; the normal API and public site require service keys.
+
+**Backend:**
 
 ```powershell
 cd backend
@@ -30,13 +115,9 @@ uv run python scripts/create_api_key.py create --label local
 uv run python -m uvicorn app.main:app --reload
 ```
 
-Set `GEMINI_API_KEY` in `backend/.env` or send a provider and provider key with API requests. Keep `.env` private. The API key printed by the key command is shown once; store it as `CODE_REVIEW_API_KEY` for the CLI.
+Set `GEMINI_API_KEY` in `backend/.env` or send provider headers with API requests. Never commit `.env`. API docs are at `http://127.0.0.1:8000/docs`.
 
-API documentation is available at `http://127.0.0.1:8000/docs`. The service exposes health and readiness checks, repository ingestion, agent requests, and session management. `backend/cli.py` provides a command line client.
-
-## Web client
-
-In another terminal:
+**Web client:**
 
 ```powershell
 cd web
@@ -44,77 +125,18 @@ npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000`, enter the service API key created above, then submit a public GitHub URL or ZIP file. The service API key and optional provider key are held in page memory and sent to the configured API address. For a remote backend, set `CORS_ORIGINS` in `backend/.env` to include the web client origin.
+Open `http://localhost:3000`, save the service key through **API connection** (optionally remembered in this browser tab only), then submit a public GitHub URL or ZIP file.
 
-## Screenshots
+**API and CLI:** `backend/cli.py` supports `ingest`, `ask` (SSE), and `sessions` with `CODE_REVIEW_API_KEY`. For a one-request review, see [CLASS_API.md](CLASS_API.md). Endpoints include `/v1/health`, `/v1/ready`, `/v1/repos/ingest`, `/v1/agent/ask`, `/v1/agent/review`, and `/v1/sessions`. Authentication uses `X-API-Key`; ownership is enforced per key ID.
 
-![Saved response to a synthetic Python review in the local browser](images/local-review.png)
+## Testing and limitations
 
-## Repository limits and safety
+- **Backend:** `cd backend && uv run python -m pytest -q` (on Windows where `uv run pytest` is blocked by Application Control, use `uv run python -m pytest`). Ruff checks use `ruff check app tests`.
+- **Web:** `cd web && npm run build && npm test` (Edge on Windows or installed Playwright Chromium on Linux).
+- **Static self-scan:** ingest the working tree with `ingest_zip` plus `run_static_checks` and `load_overview` to inspect the generated overview and findings without provider calls.
 
-The service treats submitted repositories as untrusted input and does not execute their code. ZIP uploads are capped at 50 MB, source indexing is capped at 2,000 files, and extracted repository size is bounded by configuration. Scanner availability varies by language and installed tools; responses report scanners run or skipped.
-
-## Current scope
-
-The backend and web client are under active development. The Azure release checks are below. A measured benchmark report is still pending. See [DESIGN.md](DESIGN.md) for the interface design reference.
-
-### Deployment and scanner boundaries
-
-Use one API instance behind Caddy. Set the production CORS allow-list to the exact
-HTTPS web origin, including a nonstandard port if applicable. Publish only ports
-80 and 443. Restrict SSH to administrator addresses in the Azure network security
-group. CORS controls browser reads. Every private request still needs a service key.
-Caddy allows 54 MB including multipart framing. ZIP content has a separate 50 MiB limit.
-
-The backend image includes Gitleaks 8.24.3, ripgrep, Ruff, Bandit, Radon and
-offline Python, JavaScript, TypeScript and TSX grammars. Install Gitleaks locally
-before requesting an AI review. Static analysis remains available without it.
-To provision additional grammars during trusted setup, use the language pack's
-Pack.download with the intended language names. Review requests never install tools.
-Optional oxlint must be preinstalled (recommended 1.99.0). Semgrep requires a
-preinstalled binary and a trusted local SEMGREP_RULES file outside the repository cache.
-Inspect Skipped checks for actual coverage.
-
-**Proposed isolation step.** Run scans in a disposable non-root worker with a
-read-only source mount, no provider credentials, no network or Docker socket,
-a bounded scratch volume and CPU, memory, process and time limits. Validate the
-returned report before handing masked excerpts to the API. The current subprocesses
-still share the API container, so use a trusted audience until this is in place.
-
-### Verifying a release on a small VM
-
-1. Build on a larger runner. Keep one Uvicorn process per SQLite database and
-   cache. Compose limits the API to 600 MiB and Caddy to 96 MiB. Start with a
-   32 MiB source budget and 2 MiB per file. A busy worker returns 503 with
-   Retry-After. Git clone disk use is sampled, so also set a host disk quota.
-2. Check `docker compose ps`, `/v1/health` and `/v1/ready`. Caddy health
-   checks that the built homepage loads on its loopback-only listener.
-   Readiness covers storage and reports
-   scanner and server-key availability. Neither check contacts an AI provider.
-   Set `CRT_REVISION` to the deployed commit SHA when starting the release.
-   For a VM that builds from the checked-out revision, run the following from
-   the repository root on the VM.
-
-   ```bash
-   CRT_REVISION="$(git rev-parse HEAD)" docker compose up -d --build --wait
-   ```
-
-   Run **Verify Azure deployment** in GitHub Actions for the same revision.
-   It checks the public homepage, favicon, readiness and class API authentication.
-3. Verify the public HTTPS certificate, homepage and `/v1/ready` through the
-   same hostname. Use Check connection with a separate revocable test key.
-   Submit a small synthetic ZIP containing a Python function. Confirm that
-   Gitleaks and tree-sitter ran. Use Run checks again to bypass a cached report.
-4. With permission to spend provider quota, ask what the function returns.
-   Verify the answer against the fixture and reopen the saved session. The
-   legacy telemetry field ttft_ms measures time to the first response chunk
-   after validation. It does not measure the provider's first generated token.
-5. Record peak memory and disk use during a representative review with
-   `docker stats` and `df -h`. Configure Azure cost alerts and monitor restarts.
-   The 1 GB VM still needs load testing. The smoke workflow exercises HTTP with
-   an isolated database and no paid model call. It cannot validate Azure TLS.
-
-For the local regression suite, run `uv run pytest` in backend. On Windows
-where Application Control blocks the launcher, use `uv run python -m pytest`.
-In web, run `npm ci`, `npm run build` and `npm test`. Tests use Edge on
-Windows or an installed Playwright Chromium browser on Linux.
+Limitations:
+- No latency benchmark or quality score is claimed. Response time depends on repository size, scanner availability and provider load.
+- Scanner availability varies by language and installed tools; check **Skipped checks** before relying on coverage.
+- The 2 vCPU VM has not been load tested; scanner subprocesses share the API container, and isolation into a disposable non-root worker remains proposed work.
+- Answers are bounded by the supplied evidence. Quick answers come from README documentation and are not checked against source code; use **Search the code** or **In-depth · Code** for implementation claims.

@@ -135,6 +135,8 @@ class ChatMessage(StrictModel):
     role: Literal["user", "assistant"]
     content: str
     created_at: int
+    answer_source: Literal["readme", "code"] = "code"
+    question: str | None = None
 
 
 class SessionRepository(StrictModel):

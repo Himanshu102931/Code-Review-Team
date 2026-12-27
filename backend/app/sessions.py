@@ -130,26 +130,33 @@ def get_messages(
     session = _get_owned(session_id, auth.key_id)
     with connection() as conn:
         rows = conn.execute(
-            "SELECT role, content, created_at, findings_json FROM messages "
-            "LEFT JOIN answer_findings ON message_id = messages.id "
+            "SELECT role, content, created_at, findings_json, answer_source, question "
+            "FROM messages LEFT JOIN answer_findings ON message_id = messages.id "
             "WHERE session_id = ? ORDER BY seq",
             (session_id,),
         ).fetchall()
     repo_id = str(session["repo_id"])
     source_available = _source_available(repo_id, auth.key_id)
     repository = _cached_repository(repo_id, auth.key_id) if source_available else None
+    messages: list[ChatMessage] = []
+    last_question: str | None = None
+    for row in rows:
+        if row["role"] == "user":
+            last_question = row["content"]
+        messages.append(
+            ChatMessage(
+                role=row["role"], content=row["content"], created_at=row["created_at"],
+                findings=json.loads(row["findings_json"] or "[]"),
+                answer_source=row["answer_source"] or "code",
+                question=row["question"] or (last_question if row["role"] == "assistant" else None),
+            )
+        )
     return SessionMessagesResponse(
         source_available=source_available,
         scan_available=repository is not None,
         repository=repository,
         session_id=session_id,
-        messages=[
-            ChatMessage(
-                role=row["role"], content=row["content"], created_at=row["created_at"],
-                findings=json.loads(row["findings_json"] or "[]"),
-            )
-            for row in rows
-        ],
+        messages=messages,
     )
 
 

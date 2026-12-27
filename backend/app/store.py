@@ -140,6 +140,8 @@ def append_exchange(
     user_message: str,
     assistant_message: str,
     findings: list[Finding] | None = None,
+    answer_source: Literal["readme", "code"] = "code",
+    question: str | None = None,
 ) -> None:
     """Persist one user message and the final assistant response, then trim to the limit."""
     settings = get_settings()
@@ -161,9 +163,17 @@ def append_exchange(
             (("user", user_message), ("assistant", assistant_message)), start=1
         ):
             message = conn.execute(
-                "INSERT INTO messages (session_id, seq, role, content, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (session_id, seq + offset, role, content, now),
+                "INSERT INTO messages (session_id, seq, role, content, created_at, "
+                "answer_source, question) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    seq + offset,
+                    role,
+                    content,
+                    now,
+                    answer_source if role == "assistant" else None,
+                    question if role == "assistant" else None,
+                ),
             )
             if role == "assistant" and findings:
                 conn.execute(

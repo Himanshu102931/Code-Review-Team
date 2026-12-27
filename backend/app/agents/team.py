@@ -5,6 +5,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_graph import GraphBuilder, StepContext
@@ -736,7 +737,11 @@ def _quick_context(repo: IngestedRepo, report: StaticReport) -> str:
 
 
 def _persist_exchange(
-    input_data: ReviewInput, query: str, answer: str, findings: list[Finding]
+    input_data: ReviewInput,
+    query: str,
+    answer: str,
+    findings: list[Finding],
+    answer_source: Literal["readme", "code"] = "code",
 ) -> str:
     session_id = input_data.request.session_id
     try:
@@ -746,7 +751,10 @@ def _persist_exchange(
                 input_data.repo.repo_id,
                 query[:80],
             )
-        store.append_exchange(session_id, input_data.auth.key_id, query, answer, findings)
+        store.append_exchange(
+            session_id, input_data.auth.key_id, query, answer, findings,
+            answer_source=answer_source, question=query,
+        )
     except store.SessionExpiredError:
         raise
     except FileNotFoundError:
@@ -761,7 +769,10 @@ def _persist_exchange(
             input_data.repo.repo_id,
             query[:80],
         )
-        store.append_exchange(session_id, input_data.auth.key_id, query, answer, findings)
+        store.append_exchange(
+            session_id, input_data.auth.key_id, query, answer, findings,
+            answer_source=answer_source, question=query,
+        )
     return session_id
 
 
@@ -790,7 +801,9 @@ async def _quick_readme_answer(
     model_ms = int((time.perf_counter() - started) * 1000)
     answer = report.redactor.redact(str(result.output).strip())
     calls, tokens_in, tokens_out = _result_usage(result)
-    session_id = _persist_exchange(input_data, query, answer, [])
+    session_id = _persist_exchange(
+        input_data, query, answer, [], answer_source="readme"
+    )
     logger.info(
         "review timing: depth=quick mode=summary scan_ms=%s model_ms=%s calls=%s",
         scan_ms,

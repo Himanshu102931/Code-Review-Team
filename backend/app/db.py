@@ -43,6 +43,7 @@ SCHEMA = [
         "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, seq INTEGER NOT NULL, "
         "role TEXT NOT NULL CHECK (role IN ('user', 'assistant')), "
         "content TEXT NOT NULL, created_at INTEGER NOT NULL, "
+        "answer_source TEXT, question TEXT, "
         "UNIQUE (session_id, seq), "
         "FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE)"
     ),
@@ -59,6 +60,10 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(api_keys)")}
     if "last_used_at" not in columns:
         connection.execute("ALTER TABLE api_keys ADD COLUMN last_used_at INTEGER")
+    message_columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
+    for column in ("answer_source", "question"):
+        if column not in message_columns:
+            connection.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
 
 
 def connect() -> sqlite3.Connection:

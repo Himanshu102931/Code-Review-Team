@@ -161,7 +161,8 @@ def test_config_evidence_reaches_declarations_over_docs_and_test_matrices() -> N
 
 
 def test_caddyfile_is_scanned_by_gitleaks_and_redacted() -> None:
-    token = "ghp_0123456789abcdef0123456789abcdef0123"
+    # Assemble the synthetic token in memory so no source file stores a complete credential literal.
+    token = "ghp_" + "0123456789abcdef" * 2 + "0123"
     repo = ingest_zip(
         build_zip({"Caddyfile": CADDY_SOURCE + f"# token {token}\n", "app.py": "VALUE = 1\n"})
     )

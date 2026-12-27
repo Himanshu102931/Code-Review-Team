@@ -433,14 +433,23 @@ export default function App() {
       const payload = await readApiPayload(response);
       if (!response.ok) throw new Error(getErrorMessage(payload));
       const loaded = payload as {
-        messages: ChatEntry[];
+        messages: (ChatEntry & { answer_source?: "readme" | "code" })[];
         source_available?: boolean;
         scan_available?: boolean;
         repository?: RepositoryScan | null;
       };
       const repository = loaded.scan_available === true ? loaded.repository ?? null : null;
+      let lastQuestion = "";
+      const restored: ChatEntry[] = loaded.messages.map(message => {
+        if (message.role === "user") lastQuestion = message.content;
+        return {
+          ...message,
+          source: message.answer_source ?? message.source ?? "code",
+          question: message.question ?? (message.role === "assistant" ? lastQuestion : undefined),
+        };
+      });
       setExpired(loaded.source_available === false);
-      setMessages(loaded.messages);
+      setMessages(restored);
       setSessionId(session.id);
       setSessionTitle(session.title || "Saved conversation");
       setRepoLabel("");

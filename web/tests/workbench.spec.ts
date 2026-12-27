@@ -526,3 +526,56 @@ test("question input stays above the fold on laptops and chat history scrolls in
   await expect(page.locator(".ask-form")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
 });
+
+test("saved README answers restore their source label and Search the code action", async ({page}) => {
+  const telemetry = { latency_ms: 1, llm_calls: 1, cache_hit: false };
+  const question = "What does this project implement?";
+  const answer = "From README: a compact queue service.";
+  const overview = "A local overview from the README of this repository.";
+  const requests: Record<string, unknown>[] = [];
+  const repository = {
+    repo_id: "fixture", commit_sha: "0123456789", file_count: 2, languages: ["python"],
+    overview, static_findings: [], scanners_ran: ["gitleaks"], scanners_skipped: [], cache_hit: true,
+  };
+  await page.route("https://fonts.**/*", route => route.abort());
+  await page.route("**/v1/repos/ingest", route => route.fulfill({ json: { ...repository, telemetry } }));
+  await page.route("**/v1/agent/ask", route => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    requests.push(body);
+    return route.fulfill({ contentType: "text/event-stream", body: "event: result\ndata: " + JSON.stringify({
+      answer, findings: [], telemetry, session_id: "saved-quick", answer_source: "readme",
+    }) + "\n\n" });
+  });
+  await page.route("**/v1/sessions", route => route.fulfill({ json: { sessions: [{
+    id: "saved-quick", repo_id: "fixture", title: question,
+    created_at: 1, updated_at: 1, message_count: 2,
+  }] } }));
+  await page.route("**/v1/sessions/saved-quick/messages", route => route.fulfill({ json: {
+    source_available: true, scan_available: true, session_id: "saved-quick", repository,
+    messages: [
+      { role: "user", content: question, created_at: 1, answer_source: "code", question: null },
+      { role: "assistant", content: answer, created_at: 1, answer_source: "readme", question, findings: [] },
+    ],
+  } }));
+
+  await page.goto("/");
+  await connect(page);
+  await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+  await page.getByText("Analyze \u2192").click();
+  await page.getByRole("button", { name: question }).click();
+  await expect(page.getByText("From README \u00b7 not checked against code")).toBeVisible();
+
+  await page.reload();
+  await connect(page);
+  await page.getByRole("button", { name: "Sessions" }).click();
+  await page.locator(".history-item", { hasText: question }).click();
+  await expect(page.getByText(answer, { exact: true })).toBeVisible();
+  await expect(page.getByText("From README \u00b7 not checked against code")).toBeVisible();
+  await expect(page.getByText(overview)).toBeVisible();
+
+  await page.getByRole("button", { name: "Search the code" }).click();
+  await expect.poll(() => requests.length).toBe(2);
+  expect(requests[1]).toMatchObject({
+    query: question, depth: "in_depth", session_id: "saved-quick",
+  });
+});
