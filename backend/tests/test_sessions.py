@@ -1,5 +1,6 @@
 """Persistent sessions: ownership isolation, message storage and follow-up context."""
 
+import json
 import time
 
 import pytest
@@ -317,3 +318,591 @@ def test_session_get_requires_ownership_store_level() -> None:
         store.append_exchange(session_id, key_b, "u", "a")
     assert store.delete_session(session_id, key_b) is False
     assert store.delete_session(session_id, key_a) is True
+
+
+
+
+def _write_cached_report(repo, findings, *, ran, skipped, secret_lines=None) -> None:
+    from app.repo import static_checks
+
+    (repo.root.parent / "static_report.json").write_text(
+        json.dumps(
+            {
+                "fingerprint": static_checks._fingerprint(),
+                "findings": [finding.model_dump(mode="json") for finding in findings],
+                "scanners_ran": ran,
+                "scanners_skipped": skipped,
+                "symbols": {},
+                "secret_lines": {
+                    relative: sorted(lines)
+                    for relative, lines in (secret_lines or {}).items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+def _set_clock(monkeypatch: pytest.MonkeyPatch, value: int) -> None:
+    monkeypatch.setattr(store.time, "time", lambda: value)
+
+
+
+
+def test_session_messages_restore_cached_scan_without_rescanning(monkeypatch) -> None:
+    from app.main import app
+    from app.repo import loader
+    from app.schemas import Finding, Severity
+
+    repo = loader.ingest_zip(
+        build_zip({"app.py": "API_KEY = 'super-secret-value'\nprint('hello')\n"})
+    )
+    scan_finding = Finding(
+        rule="Bandit B101",
+        file="app.py",
+        line_start=1,
+        line_end=1,
+        evidence_snippet="API_KEY = 'super-secret-value'",
+        severity=Severity.HIGH,
+        explanation="Hardcoded super-secret-value exposed.",
+        category="security",
+    )
+    answer_finding = Finding(
+        rule="answer-rule",
+        file="app.py",
+        line_start=2,
+        line_end=2,
+        evidence_snippet="print('hello')",
+        severity=Severity.LOW,
+        explanation="Per-answer finding.",
+        category="bug",
+    )
+    _write_cached_report(
+        repo,
+        [scan_finding],
+        ran=["gitleaks", "ruff"],
+        skipped=["semgrep: executable not installed"],
+        secret_lines={"app.py": {1}},
+    )
+    key_id, raw_key = issue_key("session-cache")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "cached")
+    store.append_exchange(session_id, key_id, "question", "answer", [answer_finding])
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("reopening a session must not clone or rescan")
+
+    monkeypatch.setattr("app.repo.loader.ingest_git_url", forbidden)
+    monkeypatch.setattr("app.repo.loader.ingest_zip", forbidden)
+    monkeypatch.setattr("app.repo.static_checks.run_static_checks", forbidden)
+    monkeypatch.setattr("app.main.run_static_checks", forbidden)
+
+    with TestClient(app) as client:
+        response = client.get(
+            f"/v1/sessions/{session_id}/messages", headers=_headers(raw_key)
+        )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["source_available"] is True
+    assert payload["scan_available"] is True
+    repository = payload["repository"]
+    assert repository["repo_id"] == repo.repo_id
+    assert repository["commit_sha"] == repo.commit_sha
+    assert repository["file_count"] == 1
+    assert repository["languages"] == ["python"]
+    assert repository["scanners_ran"] == ["gitleaks", "ruff"]
+    assert repository["scanners_skipped"] == ["semgrep: executable not installed"]
+    assert repository["cache_hit"] is True
+    assert repository["static_findings"][0]["rule"] == "Bandit B101"
+    assert (
+        repository["static_findings"][0]["evidence_snippet"]
+        == "[REDACTED SECRET LINE]"
+    )
+    assert "super-secret-value" not in response.text
+    assert [message["content"] for message in payload["messages"]] == ["question", "answer"]
+    assert [finding["rule"] for finding in payload["messages"][1]["findings"]] == [
+        "answer-rule"
+    ]
+    assert payload["messages"][1]["findings"][0]["evidence_snippet"] == "print('hello')"
+
+
+def test_session_messages_distinguish_missing_from_zero_finding_scan() -> None:
+    from app.main import app
+    from app.repo import loader
+
+    repo = loader.ingest_zip(build_zip({"app.py": "pass\n"}))
+    key_id, raw_key = issue_key("session-scan-state")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "state")
+    store.append_exchange(session_id, key_id, "question", "answer")
+    path = f"/v1/sessions/{session_id}/messages"
+    with TestClient(app) as client:
+        missing = client.get(path, headers=_headers(raw_key))
+        assert missing.status_code == 200
+        missing_payload = missing.json()
+        assert missing_payload["source_available"] is True
+        assert missing_payload["scan_available"] is False
+        assert missing_payload["repository"] is None
+        assert [message["content"] for message in missing_payload["messages"]] == [
+            "question",
+            "answer",
+        ]
+
+        _write_cached_report(repo, [], ran=["ruff"], skipped=[])
+        zero = client.get(path, headers=_headers(raw_key))
+        assert zero.status_code == 200
+        zero_payload = zero.json()
+        assert zero_payload["source_available"] is True
+        assert zero_payload["scan_available"] is True
+        assert zero_payload["repository"]["static_findings"] == []
+        assert zero_payload["repository"]["scanners_ran"] == ["ruff"]
+
+
+def test_session_messages_hides_cached_scan_from_other_key() -> None:
+    from app.main import app
+    from app.repo import loader
+    from app.schemas import Finding, Severity
+
+    repo = loader.ingest_zip(build_zip({"app.py": "print('hello')\n"}))
+    finding = Finding(
+        rule="Bandit B101",
+        file="app.py",
+        line_start=1,
+        line_end=1,
+        evidence_snippet="print('hello')",
+        severity=Severity.HIGH,
+        explanation="Example.",
+        category="security",
+    )
+    _write_cached_report(repo, [finding], ran=["ruff"], skipped=[])
+    owner_id, owner_key = issue_key("scan-owner")
+    other_id, other_key = issue_key("scan-other")
+    store.record_repo_owner(repo.repo_id, owner_id)
+    store.record_repo_owner(repo.repo_id, other_id)
+    session_id = store.create_session(owner_id, repo.repo_id, "owned")
+    store.append_exchange(session_id, owner_id, "question", "answer")
+    path = f"/v1/sessions/{session_id}/messages"
+    with TestClient(app) as client:
+        owned = client.get(path, headers=_headers(owner_key))
+        assert owned.status_code == 200
+        assert owned.json()["repository"]["repo_id"] == repo.repo_id
+        denied = client.get(path, headers=_headers(other_key))
+        assert denied.status_code == 404
+        assert denied.json() == {"detail": "Session not found"}
+        assert "repository" not in denied.text
+        assert repo.repo_id not in denied.text
+def test_retention_boundary_matches_purge_semantics(monkeypatch) -> None:
+    from app.main import app
+
+    clock = 2_000_000
+    _set_clock(monkeypatch, clock)
+    key_id, raw_key = issue_key("boundary")
+    store.record_repo_owner("repo-boundary", key_id)
+    session_id = store.create_session(key_id, "repo-boundary", "boundary")
+    store.append_exchange(session_id, key_id, "question", "answer")
+    retention = get_settings().session_retention_days * 86400
+    _set_clock(monkeypatch, clock + retention)
+    assert store.get_session(session_id, key_id)["id"] == session_id
+    assert store.get_history(session_id, key_id) == [
+        ("user", "question"),
+        ("assistant", "answer"),
+    ]
+    with TestClient(app) as client:
+        headers = _headers(raw_key)
+        assert client.get(f"/v1/sessions/{session_id}", headers=headers).status_code == 200
+        assert (
+            client.get(f"/v1/sessions/{session_id}/messages", headers=headers).status_code
+            == 200
+        )
+
+    _set_clock(monkeypatch, clock + retention + 1)
+    with pytest.raises(FileNotFoundError):
+        store.get_session(session_id, key_id)
+    with pytest.raises(FileNotFoundError):
+        store.get_history(session_id, key_id)
+    with TestClient(app) as client:
+        headers = _headers(raw_key)
+        metadata = client.get(f"/v1/sessions/{session_id}", headers=headers)
+        messages = client.get(f"/v1/sessions/{session_id}/messages", headers=headers)
+        missing_metadata = client.get("/v1/sessions/not-a-session", headers=headers)
+        missing_messages = client.get(
+            "/v1/sessions/not-a-session/messages", headers=headers
+        )
+    assert metadata.status_code == 404
+    assert messages.status_code == 404
+    assert metadata.json() == missing_metadata.json() == {"detail": "Session not found"}
+    assert messages.json() == missing_messages.json() == {"detail": "Session not found"}
+
+
+def test_expired_session_reads_404_before_loading_cached_report(monkeypatch) -> None:
+    from app.main import app
+    from app.repo import loader
+    from app.schemas import Finding, Severity
+
+    clock = 1_800_100_000
+    _set_clock(monkeypatch, clock)
+    repo = loader.ingest_zip(build_zip({"app.py": "print('hello')\n"}))
+    report_finding = Finding(
+        rule="report-rule",
+        file="app.py",
+        line_start=1,
+        line_end=1,
+        evidence_snippet="print('hello')",
+        severity=Severity.HIGH,
+        explanation="EXPIRED REPORT FINDING",
+        category="security",
+    )
+    _write_cached_report(repo, [report_finding], ran=["ruff"], skipped=[])
+    answer_finding = Finding(
+        rule="answer-rule",
+        file="app.py",
+        line_start=1,
+        line_end=1,
+        evidence_snippet="print('hello')",
+        severity=Severity.LOW,
+        explanation="EXPIRED ANSWER FINDING",
+        category="bug",
+    )
+    key_id, raw_key = issue_key("expired-report")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "expired")
+    store.append_exchange(
+        session_id, key_id, "old question", "old answer", [answer_finding]
+    )
+    retention = get_settings().session_retention_days * 86400
+    _set_clock(monkeypatch, clock + retention + 1)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("expired session must not load cached repository data")
+
+    monkeypatch.setattr("app.sessions._cached_repository", forbidden)
+    monkeypatch.setattr("app.sessions.read_cached_report", forbidden)
+    with TestClient(app) as client:
+        headers = _headers(raw_key)
+        metadata = client.get(f"/v1/sessions/{session_id}", headers=headers)
+        messages = client.get(f"/v1/sessions/{session_id}/messages", headers=headers)
+        missing_metadata = client.get("/v1/sessions/not-a-session", headers=headers)
+        missing_messages = client.get(
+            "/v1/sessions/not-a-session/messages", headers=headers
+        )
+    assert metadata.status_code == messages.status_code == 404
+    assert metadata.json() == missing_metadata.json()
+    assert messages.json() == missing_messages.json()
+    for response in (metadata, messages):
+        assert "old question" not in response.text
+        assert "old answer" not in response.text
+        assert "EXPIRED ANSWER FINDING" not in response.text
+        assert "EXPIRED REPORT FINDING" not in response.text
+        assert "repository" not in response.text
+
+
+def test_expired_follow_up_returns_404_before_model_call_after_lookup(monkeypatch, quiet_review) -> None:
+    from app.main import app
+    from app.repo import loader
+
+    clock = 1_800_200_500
+    _set_clock(monkeypatch, clock)
+    repo = loader.ingest_zip(build_zip({"app.py": "pass\n"}))
+    key_id, raw_key = issue_key("expired-after-lookup")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "expired")
+    store.append_exchange(session_id, key_id, "old question", "old answer")
+    retention = get_settings().session_retention_days * 86400
+    called = {"plan": False}
+    real_get_history = store.get_history
+
+    def expired_get_history(*args, **kwargs):
+        _set_clock(monkeypatch, clock + retention + 1)
+        return real_get_history(*args, **kwargs)
+
+    def forbidden_plan(auth, role):
+        called["plan"] = True
+        raise AssertionError("expired follow-up must not resolve a model plan")
+
+    monkeypatch.setattr(store, "get_history", expired_get_history)
+    monkeypatch.setattr("app.main.resolve_model_plan", forbidden_plan)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/agent/ask",
+            headers=_headers(raw_key),
+            json={"session_id": session_id, "query": "follow up"},
+        )
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Session not found"}
+    assert called["plan"] is False
+    assert quiet_review.state["prompts"] == []
+
+
+def test_expired_follow_up_returns_404_before_model_call(quiet_review, monkeypatch) -> None:
+    from app.main import app
+    from app.repo import loader
+
+    clock = 1_800_200_000
+    _set_clock(monkeypatch, clock)
+    repo = loader.ingest_zip(build_zip({"app.py": "pass\n"}))
+    key_id, raw_key = issue_key("expired-follow-up")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "expired")
+    store.append_exchange(session_id, key_id, "old question", "old answer")
+    retention = get_settings().session_retention_days * 86400
+    _set_clock(monkeypatch, clock + retention + 1)
+    called = {"plan": False}
+
+    def forbidden_plan(auth, role):
+        called["plan"] = True
+        raise AssertionError("expired follow-up must not resolve a model plan")
+
+    monkeypatch.setattr("app.main.resolve_model_plan", forbidden_plan)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/agent/ask",
+            headers=_headers(raw_key),
+            json={"session_id": session_id, "query": "follow up"},
+        )
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Session not found"}
+    assert called["plan"] is False
+    assert quiet_review.state["prompts"] == []
+
+
+def test_expired_cleanup_during_active_review_fails_closed(quiet_review, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.agents.team import AnalysisResult
+    from app.main import app
+    from app.repo import loader
+    from app.schemas import Finding, Severity
+
+    clock = 1_800_350_000
+    clock_state = {"now": clock}
+    monkeypatch.setattr(store.time, "time", lambda: clock_state["now"])
+    repo = loader.ingest_zip(build_zip({"app.py": "pass\n"}))
+    key_id, raw_key = issue_key("expired-cleanup-mid-review")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "expires")
+    store.append_exchange(session_id, key_id, "old question", "old answer")
+    retention = get_settings().session_retention_days * 86400
+
+    class CleanupAgent:
+        async def run(self, prompt, usage_limits=None):
+            clock_state["now"] = clock + retention + 1
+            store.purge_expired_sessions()
+            output = AnalysisResult(
+                answer="late answer",
+                findings=[
+                    Finding(
+                        rule="late-rule",
+                        file="app.py",
+                        line_start=1,
+                        line_end=1,
+                        evidence_snippet="pass",
+                        severity=Severity.HIGH,
+                        explanation="Late finding.",
+                        category="bug",
+                    )
+                ],
+            )
+            return SimpleNamespace(output=output, usage=None)
+
+    class ClosingPlan:
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "app.agents.team.make_agent",
+        lambda *args, **kwargs: (CleanupAgent(), ClosingPlan()),
+    )
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/agent/ask",
+            headers=_headers(raw_key),
+            json={
+                "session_id": session_id,
+                "query": "late question",
+                "mode": "bugs",
+            },
+        ) as response:
+            assert response.status_code == 200
+            events = parse_sse(response.iter_lines())
+    assert any(
+        event == "error" and "Session expired" in data.get("detail", "")
+        for event, data in events
+    )
+    assert not any(event == "result" for event, _ in events)
+    with store.connection() as conn:
+        session_count = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        message_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        finding_count = conn.execute("SELECT COUNT(*) FROM answer_findings").fetchone()[0]
+    assert session_count == 0
+    assert message_count == 0
+    assert finding_count == 0
+
+
+def test_append_rejects_session_expiring_during_review(quiet_review, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.agents.team import AnalysisResult
+    from app.main import app
+    from app.repo import loader
+    from app.schemas import Finding, Severity
+
+    clock = 1_800_300_000
+    clock_state = {"now": clock}
+    monkeypatch.setattr(store.time, "time", lambda: clock_state["now"])
+    repo = loader.ingest_zip(build_zip({"app.py": "pass\n"}))
+    key_id, raw_key = issue_key("expires-mid-review")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "expires")
+    store.append_exchange(session_id, key_id, "old question", "old answer")
+    retention = get_settings().session_retention_days * 86400
+
+    class AdvancingAgent:
+        async def run(self, prompt, usage_limits=None):
+            clock_state["now"] = clock + retention + 1
+            output = AnalysisResult(
+                answer="late answer",
+                findings=[
+                    Finding(
+                        rule="late-rule",
+                        file="app.py",
+                        line_start=1,
+                        line_end=1,
+                        evidence_snippet="pass",
+                        severity=Severity.HIGH,
+                        explanation="Late finding.",
+                        category="bug",
+                    )
+                ],
+            )
+            return SimpleNamespace(output=output, usage=None)
+
+    class ClosingPlan:
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "app.agents.team.make_agent",
+        lambda *args, **kwargs: (AdvancingAgent(), ClosingPlan()),
+    )
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/agent/ask",
+            headers=_headers(raw_key),
+            json={
+                "session_id": session_id,
+                "query": "late question",
+                "mode": "bugs",
+            },
+        ) as response:
+            assert response.status_code == 200
+            events = parse_sse(response.iter_lines())
+    assert any(
+        event == "error" and "Session expired" in data.get("detail", "")
+        for event, data in events
+    )
+    assert not any(event == "result" for event, _ in events)
+    with store.connection() as conn:
+        sessions = conn.execute("SELECT id, updated_at FROM sessions").fetchall()
+        messages = conn.execute(
+            "SELECT content FROM messages WHERE session_id = ? ORDER BY seq",
+            (session_id,),
+        ).fetchall()
+        late_findings = conn.execute(
+            "SELECT COUNT(*) FROM answer_findings WHERE findings_json LIKE '%late-rule%'"
+        ).fetchone()[0]
+    assert len(sessions) == 1
+    assert sessions[0]["id"] == session_id
+    assert sessions[0]["updated_at"] == clock
+    assert [row["content"] for row in messages] == ["old question", "old answer"]
+    assert late_findings == 0
+
+
+def test_deleted_session_mid_review_still_recovers_with_new_session(
+    quiet_review, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from app.agents.team import AnalysisResult
+    from app.main import app
+    from app.repo import loader
+
+    clock = 1_800_400_000
+    _set_clock(monkeypatch, clock)
+    repo = loader.ingest_zip(build_zip({"app.py": "pass\n"}))
+    key_id, raw_key = issue_key("deleted-mid-review")
+    store.record_repo_owner(repo.repo_id, key_id)
+    session_id = store.create_session(key_id, repo.repo_id, "deleted")
+    store.append_exchange(session_id, key_id, "old question", "old answer")
+
+    class DeletingAgent:
+        async def run(self, prompt, usage_limits=None):
+            assert store.delete_session(session_id, key_id)
+            output = AnalysisResult(answer="recovered answer", findings=[])
+            return SimpleNamespace(output=output, usage=None)
+
+    class ClosingPlan:
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "app.agents.team.make_agent",
+        lambda *args, **kwargs: (DeletingAgent(), ClosingPlan()),
+    )
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/agent/ask",
+            headers=_headers(raw_key),
+            json={
+                "session_id": session_id,
+                "query": "new question",
+                "mode": "bugs",
+            },
+        ) as response:
+            assert response.status_code == 200
+            events = parse_sse(response.iter_lines())
+    results = [data for event, data in events if event == "result"]
+    assert results
+    new_session_id = results[-1]["session_id"]
+    assert new_session_id and new_session_id != session_id
+    with store.connection() as conn:
+        old = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT role, content FROM messages WHERE session_id = ? ORDER BY seq",
+            (new_session_id,),
+        ).fetchall()
+    assert old == 0
+    assert [(row["role"], row["content"]) for row in rows] == [
+        ("user", "new question"),
+        ("assistant", "recovered answer"),
+    ]
+
+
+def test_retention_cleanup_removes_dependent_records(monkeypatch) -> None:
+    from app.schemas import Finding, Severity
+
+    clock = 1_800_500_000
+    _set_clock(monkeypatch, clock)
+    key_id, _ = issue_key("cleanup-records")
+    store.record_repo_owner("repo-cleanup", key_id)
+    session_id = store.create_session(key_id, "repo-cleanup", "cleanup")
+    finding = Finding(
+        rule="cleanup-rule",
+        file="app.py",
+        line_start=1,
+        line_end=1,
+        evidence_snippet="pass",
+        severity=Severity.LOW,
+        explanation="Cleanup finding.",
+        category="bug",
+    )
+    store.append_exchange(session_id, key_id, "question", "answer", [finding])
+    retention = get_settings().session_retention_days * 86400
+    _set_clock(monkeypatch, clock + retention + 1)
+    assert store.list_sessions(key_id) == []
+    with store.connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM answer_findings").fetchone()[0] == 0

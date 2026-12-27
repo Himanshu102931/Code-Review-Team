@@ -20,6 +20,23 @@ class SessionLimitError(Exception):
     """Raised when an API key already owns the maximum number of sessions."""
 
 
+class SessionExpiredError(FileNotFoundError):
+    """Raised when a session exists but has passed its retention boundary."""
+
+
+def _expiry_cutoff(now: int) -> int:
+    return now - get_settings().session_retention_days * 86400
+
+
+def _is_expired(updated_at: int, now: int) -> bool:
+    return updated_at < _expiry_cutoff(now)
+
+
+def is_session_expired(updated_at: int, now: int | None = None) -> bool:
+    current = int(time.time()) if now is None else now
+    return _is_expired(updated_at, current)
+
+
 def record_repo_owner(repo_id: str, key_id: str) -> None:
     with connection() as conn:
         conn.execute(
@@ -44,7 +61,7 @@ def require_repo_owner(repo_id: str, key_id: str) -> None:
 
 
 def purge_expired_sessions() -> None:
-    cutoff = int(time.time()) - get_settings().session_retention_days * 86400
+    cutoff = _expiry_cutoff(int(time.time()))
     with connection() as conn:
         conn.execute(
             "DELETE FROM sessions WHERE updated_at < ?",
@@ -85,7 +102,7 @@ def _session_row(session_id: str, key_id: str):
 
 def get_session(session_id: str, key_id: str) -> dict[str, object]:
     row = _session_row(session_id, key_id)
-    if row is None:
+    if row is None or _is_expired(int(row["updated_at"]), int(time.time())):
         raise FileNotFoundError("Session not found")
     session = dict(row)
     with connection() as conn:
@@ -126,14 +143,16 @@ def append_exchange(
 ) -> None:
     """Persist one user message and the final assistant response, then trim to the limit."""
     settings = get_settings()
-    now = int(time.time())
     with connection(immediate=True) as conn:
+        now = int(time.time())
         row = conn.execute(
-            "SELECT 1 FROM sessions WHERE id = ? AND key_id = ?",
+            "SELECT updated_at FROM sessions WHERE id = ? AND key_id = ?",
             (session_id, key_id),
         ).fetchone()
         if row is None:
             raise FileNotFoundError("Session not found")
+        if _is_expired(int(row["updated_at"]), now):
+            raise SessionExpiredError("Session expired")
         seq = conn.execute(
             "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?",
             (session_id,),
@@ -178,7 +197,8 @@ def get_history(
     settings = get_settings()
     limit = max_messages if max_messages is not None else settings.history_max_messages
     cap = char_cap if char_cap is not None else settings.history_max_chars
-    if _session_row(session_id, key_id) is None:
+    row = _session_row(session_id, key_id)
+    if row is None or _is_expired(int(row["updated_at"]), int(time.time())):
         raise FileNotFoundError("Session not found")
     with connection() as conn:
         rows = conn.execute(

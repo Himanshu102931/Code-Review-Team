@@ -26,6 +26,7 @@ class Severity(StrEnum):
 
 
 class Finding(StrictModel):
+    rule: str = ""
     file: str
     line_start: int = Field(ge=1)
     line_end: int = Field(ge=1)
@@ -74,6 +75,7 @@ class RepoIngestResponse(StrictModel):
 
 
 class AskRequest(StrictModel):
+    include_tests: bool = False
     repo_id: str | None = Field(default=None, min_length=1, max_length=128)
     session_id: str | None = Field(default=None, min_length=1, max_length=64)
     query: str = Field(min_length=1, max_length=12000)
@@ -132,7 +134,20 @@ class ChatMessage(StrictModel):
     created_at: int
 
 
+class SessionRepository(StrictModel):
+    repo_id: str
+    commit_sha: str
+    file_count: int
+    languages: list[str]
+    static_findings: list[Finding]
+    scanners_ran: list[str]
+    scanners_skipped: list[str]
+    cache_hit: bool = True
+
+
 class SessionMessagesResponse(StrictModel):
     source_available: bool = True
+    scan_available: bool = False
+    repository: SessionRepository | None = None
     session_id: str
     messages: list[ChatMessage]

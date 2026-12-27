@@ -254,6 +254,7 @@ async def _stream_review(
     is_disconnected: Callable[[], Awaitable[bool]],
     history: list[HistoryEntry],
     timeout_seconds: float,
+    session_updated_at: int | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     """Yield SSE events. WorkLimit owns the repository until the response closes."""
     events: asyncio.Queue[tuple[str, dict[str, object]]] = asyncio.Queue()
@@ -275,6 +276,7 @@ async def _stream_review(
                 cache_hit=repo.cache_hit,
                 emit=emit,
                 history=history,
+                session_updated_at=session_updated_at,
             )
         )
     )
@@ -368,6 +370,15 @@ async def _stream_review(
                 "telemetry": _error_telemetry(started, repo, llm_calls_started),
             },
         )
+    except store.SessionExpiredError:
+        yield _event(
+            "error",
+            {
+                "detail": "Session expired. Start a new conversation.",
+                "status_code": 404,
+                "telemetry": _error_telemetry(started, repo, llm_calls_started),
+            },
+        )
     except ValueError as error:
         message = str(error)
         if message not in {
@@ -412,11 +423,11 @@ async def ask_agent(
     request: Request,
     auth: Annotated[AuthContext, Depends(authenticate)],
 ) -> EventSourceResponse:
-    repo, history = await _prepare_review(body, request, auth)
+    repo, history, session_updated_at = await _prepare_review(body, request, auth)
     return EventSourceResponse(
         _stream_review(
             repo, body, auth, time.perf_counter(), request.is_disconnected, history,
-            get_settings().review_timeout_seconds,
+            get_settings().review_timeout_seconds, session_updated_at,
         ),
         ping=15,
         send_timeout=30,
@@ -426,8 +437,9 @@ async def ask_agent(
 
 async def _prepare_review(
     body: AskRequest, request: Request, auth: AuthContext
-) -> tuple[IngestedRepo, list[HistoryEntry]]:
+) -> tuple[IngestedRepo, list[HistoryEntry], int | None]:
     started = time.perf_counter()
+    session_updated_at: int | None = None
     if body.session_id:
         try:
             session = store.get_session(body.session_id, auth.key_id)
@@ -439,6 +451,7 @@ async def _prepare_review(
                 detail="repo_id does not match the session's repository",
             )
         repo_id = str(session["repo_id"])
+        session_updated_at = int(session["updated_at"])
     else:
         repo_id = body.repo_id or ""
     try:
@@ -452,7 +465,12 @@ async def _prepare_review(
             status_code=404,
             detail="Source expired. Analyze the URL or ZIP again, then reopen this session.",
         ) from error
-    history = store.get_history(body.session_id, auth.key_id) if body.session_id else []
+    history: list[HistoryEntry] = []
+    if body.session_id:
+        try:
+            history = store.get_history(body.session_id, auth.key_id)
+        except FileNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Session not found") from error
     retain_repo(repo.repo_id)
     request.state.retained_repo = repo.repo_id
     try:
@@ -467,7 +485,7 @@ async def _prepare_review(
             },
         ) from error
 
-    return repo, history
+    return repo, history, session_updated_at
 
 
 @app.post("/v1/agent/review", response_model=AgentReviewResponse)
@@ -480,10 +498,10 @@ async def review_repository(
     started = time.perf_counter()
     scan = await ingest_repository(auth, url=body.repository_url)
     question = AskRequest(repo_id=scan.repo_id, query=body.message, mode=body.mode)
-    repo, history = await _prepare_review(question, request, auth)
+    repo, history, session_updated_at = await _prepare_review(question, request, auth)
     events = _stream_review(
         repo, question, auth, started, request.is_disconnected, history,
-        get_settings().review_timeout_seconds,
+        get_settings().review_timeout_seconds, session_updated_at,
     )
     async with aclosing(events):
         async for event in events:

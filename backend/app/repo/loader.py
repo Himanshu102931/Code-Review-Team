@@ -43,6 +43,8 @@ IGNORED_FILES = {
     "uv.lock",
     "yarn.lock",
 }
+SELECTION_REVISION = 2
+EXTENSIONLESS_CONFIG_FILES = {"caddyfile", "dockerfile", "makefile", "procfile"}
 SOURCE_SUFFIXES = {
     ".c",
     ".cc",
@@ -101,7 +103,7 @@ def _selected(relative: Path) -> bool:
         return False
     name = relative.name.lower()
     return (
-        relative.suffix.lower() in SOURCE_SUFFIXES
+        (relative.suffix.lower() in SOURCE_SUFFIXES or name in EXTENSIONLESS_CONFIG_FILES)
         and name not in IGNORED_FILES
         and ".min." not in name
         and not name.endswith(".min.js")
@@ -196,41 +198,10 @@ def _cache_source(
     destination = cache_root / repo_id
     manifest = destination / "manifest.json"
     if manifest.is_file():
-        reserve_cache(destination)
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        os.utime(destination, None)
-        return IngestedRepo(
-            repo_id,
-            commit_sha,
-            destination / "source",
-            tuple(data["files"]),
-            tuple(data.get("filters_applied", filters)),
-            True,
-        )
-
-    files = _bounded_files(source_root)
-    if not files:
-        raise ValueError("Repository contains no supported source or documentation files")
-    relative_paths = [relative.as_posix() for _, relative in files]
-    manifest_text = json.dumps(
-        {"commit_sha": commit_sha, "files": relative_paths, "filters_applied": filters}
-    )
-    reserve_cache(destination, sum(p.stat().st_size for p, _ in files) + len(manifest_text))
-    temporary = Path(tempfile.mkdtemp(prefix=".ingest-", dir=cache_root))
-    source_dir = temporary / "source"
-    source_dir.mkdir()
-    complete = False
-    try:
-        for source, relative in files:
-            target = source_dir / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
-        (temporary / "manifest.json").write_text(manifest_text, encoding="utf-8")
-        if (destination / "manifest.json").is_file():
-            data = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+        if data.get("selection_revision") == SELECTION_REVISION:
+            reserve_cache(destination)
             os.utime(destination, None)
-            shutil.rmtree(temporary)
-            complete = True
             return IngestedRepo(
                 repo_id,
                 commit_sha,
@@ -239,11 +210,64 @@ def _cache_source(
                 tuple(data.get("filters_applied", filters)),
                 True,
             )
+    # Build and validate the replacement before touching any existing cache entry.
+    files = _bounded_files(source_root)
+    if not files:
+        raise ValueError("Repository contains no supported source or documentation files")
+    relative_paths = [relative.as_posix() for _, relative in files]
+    manifest_text = json.dumps(
+        {
+            "selection_revision": SELECTION_REVISION,
+            "commit_sha": commit_sha,
+            "files": relative_paths,
+            "filters_applied": filters,
+        }
+    )
+    reserve_cache(destination, sum(p.stat().st_size for p, _ in files) + len(manifest_text))
+    temporary = Path(tempfile.mkdtemp(prefix=".ingest-", dir=cache_root))
+    source_dir = temporary / "source"
+    source_dir.mkdir()
+    complete = False
+    keep_backup = False
+    backup: Path | None = None
+    try:
+        for source, relative in files:
+            target = source_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+        (temporary / "manifest.json").write_text(manifest_text, encoding="utf-8")
+        if (destination / "manifest.json").is_file():
+            data = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+            if data.get("selection_revision") == SELECTION_REVISION:
+                os.utime(destination, None)
+                shutil.rmtree(temporary)
+                complete = True
+                return IngestedRepo(
+                    repo_id,
+                    commit_sha,
+                    destination / "source",
+                    tuple(data["files"]),
+                    tuple(data.get("filters_applied", filters)),
+                    True,
+                )
         if destination.exists():
-            shutil.rmtree(destination)
+            backup = Path(tempfile.mkdtemp(prefix=".old-", dir=cache_root))
+            backup.rmdir()
+            os.replace(destination, backup)
         os.replace(temporary, destination)
         complete = True
+    except Exception:
+        if backup is not None and backup.exists() and not destination.exists():
+            try:
+                os.replace(backup, destination)
+            except Exception:
+                keep_backup = True
+                raise
+            backup = None
+        raise
     finally:
+        if backup is not None and backup.exists() and not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
         if not complete:
             shutil.rmtree(temporary, ignore_errors=True)
     os.utime(destination, None)
@@ -405,6 +429,10 @@ def get_repo(repo_id: str) -> IngestedRepo:
     if not candidate.is_relative_to(cache_root) or not (candidate / "manifest.json").is_file():
         raise FileNotFoundError("Repository not found in the local cache")
     manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("selection_revision") != SELECTION_REVISION:
+        raise FileNotFoundError(
+            "Cached repository uses an outdated ingestion; re-ingest the source"
+        )
     os.utime(candidate, None)
     return IngestedRepo(
         repo_id,

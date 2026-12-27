@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from conftest import build_zip
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
@@ -114,7 +115,10 @@ def test_bounded_rg_results_mask_gitleaks_lines(isolated_settings: None) -> None
 
 
 def test_ast_finds_nested_loops_and_recursion(isolated_settings: None) -> None:
-    repo = ingest_zip(_zip_fixture())
+    source = (Path(__file__).parent / "fixtures" / "mini_buggy" / "buggy.py").read_text(
+        encoding="utf-8"
+    )
+    repo = ingest_zip(build_zip({"buggy.py": source}))
     index = index_repo(repo)
     if any("native parser import failed" in reason for reason in index.skipped):
         pytest.skip("Tree-sitter native extension is blocked by local application control")
@@ -308,3 +312,28 @@ def test_test_paths(path):
 
     assert _test_file(path)
     assert not _test_file("src/contest.py")
+
+def test_scanner_preserves_concrete_risks_and_drops_loop_name_guesses(isolated_settings):
+    source = """import sqlite3
+import subprocess
+
+def check(rows, db: sqlite3.Connection):
+    value = input()
+    for item in rows:
+        rows.get(item)
+        item.append(value)
+        db.execute("SELECT 1"); db.execute("SELECT 2")
+    subprocess.run(value, shell=True)
+    db.execute(f"SELECT id FROM items WHERE name = '{value}'")
+    subprocess.run(["git", "status"])
+    subprocess.run([value])
+"""
+    report = run_static_checks(ingest_zip(build_zip({"sample.py": source})))
+    issues = {(f.line_start, f.rule) for f in report.findings if f.category == "security"}
+    assert (10, "Bandit B602") in issues
+    assert (11, "Bandit B608") in issues
+    assert (13, "Bandit B603") in issues
+    assert not any(line in {2, 12} for line, _ in issues)
+    loops = [f for f in report.findings if f.what == "Repeated database or network work."]
+    assert [(f.line_start, f.severity) for f in loops] == [(9, Severity.MEDIUM)]
+    assert not any(f.category == "complexity" and f.line_start in {7, 8} for f in report.findings)

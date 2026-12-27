@@ -15,7 +15,8 @@ from pydantic import ValidationError
 
 from app.config import get_settings
 from app.repo.indexer import RepoIndex, index_repo
-from app.repo.loader import IngestedRepo, reserve_cache
+from app.repo.loader import SELECTION_REVISION, IngestedRepo, reserve_cache
+from app.repo.python_calls import inspect_calls
 from app.schemas import Finding, Severity
 
 SECRET_ASSIGNMENT = re.compile(
@@ -139,6 +140,7 @@ def _new_finding(
     severity: Severity,
     category: str,
     explanation: str,
+    rule: str,
     evidence: str | None = None,
 ) -> Finding | None:
     relative = _normalize_path(repo, path)
@@ -148,6 +150,7 @@ def _new_finding(
     end = max(start, line_end)
     snippet = _source_evidence(repo, relative, start, end) if evidence is None else evidence
     return Finding(
+        rule=rule,
         file=relative,
         line_start=start,
         line_end=end,
@@ -280,6 +283,7 @@ def _gitleaks(
             line_start=line,
             line_end=line_end,
             severity=Severity.MEDIUM if generic else Severity.CRITICAL,
+            rule=f"gitleaks:{rule}",
             category="secret",
             explanation=(
                 f"Secret candidate ({rule}). Verify whether this is a real credential."
@@ -293,7 +297,8 @@ def _gitleaks(
 
 def _test_file(path: str) -> bool:
     path = path.replace("\\", "/").lower()
-    pattern = r"(^|/)(tests?|__tests__)/|(^|/)test_|_test\.py$|\.(test|spec)\."
+    pattern = (r"(^|/)(tests?|__tests__|fixtures?|__fixtures__)/"
+               r"|(^|/)test_|_test\.py$|\.(test|spec)\.")
     return bool(re.search(pattern, path))
 
 
@@ -326,6 +331,7 @@ def _python_tools(
                 line_end=item.get("end_location", {}).get("row", location.get("row", 1)),
                 severity=Severity.LOW,
                 category="lint",
+                rule=f"ruff:{item.get('code')}",
                 explanation=f"ruff {item.get('code', '')}: {item.get('message', 'Lint issue')}",
             )
             if finding:
@@ -353,10 +359,30 @@ def _python_tools(
         skipped.append(issue)
     else:
         ran.append("bandit")
+        command_risks: dict[str, set[int]] = {}
         for item in bandit.get("results", []):
             rule = item.get("test_id")
             if rule == "B101" and _test_file(item.get("filename", "")):
                 continue
+            relative = _normalize_path(repo, item["filename"])
+            if relative not in repo.files:
+                continue
+            note = rule in {"B404", "B603", "B607"}
+            # Bandit also reports escaping-only XML imports and type-narrowing assertions.
+            line = item.get("code", "")
+            current = next((text.split(" ", 1)[-1].strip() for text in line.splitlines()
+                            if text.startswith(f"{item['line_number']} ")), "")
+            if rule == "B406" and re.fullmatch(
+                r"from xml\.sax\.saxutils import (?:escape|quoteattr)(?:, (?:escape|quoteattr))*",
+                current,
+            ):
+                note = True
+            if rule == "B101" and re.fullmatch(r"assert \w+\.stdout is not None", current):
+                note = True
+            if rule in {"B603", "B607"}:
+                if relative not in command_risks:
+                    command_risks[relative] = inspect_calls((repo.root / relative).read_bytes())[1]
+                note = item["line_number"] not in command_risks[relative]
             severity_name = str(item.get("issue_severity", "LOW")).upper()
             severity = (
                 Severity.HIGH
@@ -371,8 +397,9 @@ def _python_tools(
                 path=item.get("filename", ""),
                 line_start=item.get("line_number", 1),
                 line_end=item.get("line_number", 1),
-                severity=severity,
-                category="security",
+                severity=Severity.INFO if note else severity,
+                category="note" if note else "security",
+                rule=f"Bandit {rule}",
                 explanation=f"Bandit {rule}: {item.get('issue_text', 'Security concern')}",
             )
             if finding:
@@ -398,6 +425,7 @@ def _python_tools(
                     line_end=block.get("endline", block.get("lineno", 1)),
                     severity=Severity.MEDIUM,
                     category="complexity",
+                    rule="radon:cyclomatic-complexity",
                     explanation=(
                         f"radon reports cyclomatic complexity {block.get('complexity')} "
                         f"(rank {block.get('rank')}) for {block.get('name', 'this block')}. "
@@ -427,6 +455,7 @@ def _python_tools(
                     line_end=1,
                     severity=Severity.LOW,
                     category="maintainability",
+                    rule="radon:maintainability",
                     explanation=(
                         f"radon maintainability index is {entry.get('mi')} "
                         f"(rank {entry.get('rank')})."
@@ -477,6 +506,7 @@ def _javascript_tool(
             line_end=location.get("end_line", location.get("start_line", 1)),
             severity=Severity.LOW,
             category="lint",
+            rule=f"oxlint:{item.get('code') or item.get('message')}",
             explanation=f"oxlint: {item.get('message', 'Lint issue')}",
         )
         if finding:
@@ -537,6 +567,7 @@ def _semgrep_tool(
             line_end=end.get("line", start.get("line", 1)),
             severity=severity,
             category="security",
+            rule=f"semgrep:{item.get('check_id', 'rule')}",
             explanation=(
                 f"semgrep {extra.get('check_id', 'rule')}: "
                 f"{extra.get('message', 'Potential issue')}"
@@ -573,7 +604,8 @@ def _derive_secrets(repo: IngestedRepo, secret_lines: dict[str, set[int]]) -> se
 def _fingerprint() -> str:
     settings = get_settings()
     profile = {
-        "revision": 4,
+        "revision": 6,
+        "selection_revision": SELECTION_REVISION,
         "limit": settings.max_static_findings,
         "tools": scanner_availability(),
         "oxlint": settings.oxlint_version,
@@ -651,6 +683,12 @@ def _read_cached_report(repo: IngestedRepo, path: Path) -> tuple[StaticReport | 
         return None, f"static-cache: invalid cached report ({type(error).__name__}); rescanning"
 
 
+def read_cached_report(repo: IngestedRepo) -> StaticReport | None:
+    """Read a valid cached scan report without running any scanner."""
+    report, _issue = _read_cached_report(repo, repo.root.parent / "static_report.json")
+    return report
+
+
 def _run_group(function, repo: IngestedRepo, redactor: SecretRedactor):
     findings: list[Finding] = []
     ran: list[str] = []
@@ -710,6 +748,7 @@ def run_static_checks(repo: IngestedRepo) -> StaticReport:
         for finding in findings
     ]
 
+    findings = list({(f.file, f.line_start, f.rule): f for f in findings}.values())
     if len(findings) > get_settings().max_static_findings:
         findings = findings[: get_settings().max_static_findings]
         skipped.append(f"static findings capped at {get_settings().max_static_findings} records")

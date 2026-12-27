@@ -5,13 +5,16 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app import store
 from app.auth import AuthContext, authenticate
-from app.config import get_settings
 from app.db import connection
+from app.repo.indexer import detect_language
+from app.repo.loader import get_repo
+from app.repo.static_checks import read_cached_report
 from app.schemas import (
     ChatMessage,
     SessionCreateRequest,
     SessionListResponse,
     SessionMessagesResponse,
+    SessionRepository,
     SessionSummary,
 )
 
@@ -34,6 +37,44 @@ def _get_owned(session_id: str, key_id: str) -> dict[str, object]:
         return store.get_session(session_id, key_id)
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail="Session not found") from error
+
+
+def _source_available(repo_id: str, key_id: str) -> bool:
+    """Use the same validity check as new reviews, including owner and revision checks."""
+    if not store.owns_repo(repo_id, key_id):
+        return False
+    try:
+        get_repo(repo_id)
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+    return True
+
+
+def _cached_repository(repo_id: str, key_id: str) -> SessionRepository | None:
+    if not store.owns_repo(repo_id, key_id):
+        return None
+    try:
+        repo = get_repo(repo_id)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    report = read_cached_report(repo)
+    if report is None:
+        return None
+    languages = sorted(
+        language
+        for language in (detect_language(relative) for relative in repo.files)
+        if language is not None
+    )
+    return SessionRepository(
+        repo_id=repo.repo_id,
+        commit_sha=repo.commit_sha,
+        file_count=len(repo.files),
+        languages=languages,
+        static_findings=report.findings,
+        scanners_ran=report.scanners_ran,
+        scanners_skipped=report.scanners_skipped,
+        cache_hit=True,
+    )
 
 
 @router.post(
@@ -96,9 +137,13 @@ def get_messages(
             "WHERE session_id = ? ORDER BY seq",
             (session_id,),
         ).fetchall()
-    manifest = get_settings().repo_cache_dir / str(session["repo_id"]) / "manifest.json"
+    repo_id = str(session["repo_id"])
+    source_available = _source_available(repo_id, auth.key_id)
+    repository = _cached_repository(repo_id, auth.key_id) if source_available else None
     return SessionMessagesResponse(
-        source_available=manifest.is_file(),
+        source_available=source_available,
+        scan_available=repository is not None,
+        repository=repository,
         session_id=session_id,
         messages=[
             ChatMessage(

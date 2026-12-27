@@ -5,6 +5,7 @@ import Markdown from "react-markdown";
 
 type Severity = "critical" | "high" | "medium" | "low" | "info";
 type Finding = {
+  rule?: string;
   file: string;
   line_start: number;
   line_end: number;
@@ -30,7 +31,7 @@ type Telemetry = {
   scanners_ran: string[];
   scanners_skipped: string[];
 };
-type Ingest = {
+type RepositoryScan = {
   repo_id: string;
   commit_sha: string;
   file_count: number;
@@ -39,8 +40,8 @@ type Ingest = {
   scanners_ran: string[];
   scanners_skipped: string[];
   cache_hit: boolean;
-  telemetry: Telemetry;
 };
+type Ingest = RepositoryScan & { telemetry: Telemetry };
 type ReviewResult = {
   mode: string;
   answer: string;
@@ -56,7 +57,7 @@ type ConnectionSettings = {
   provider: string;
   providerKey: string;
 };
-type FindingFilter = "all" | "bugs" | "security" | "complexity" | "quality";
+type FindingFilter = "all" | "bugs" | "security";
 type SeverityFilter = "all" | Severity;
 type Session = {
   id: string;
@@ -84,8 +85,7 @@ const findingFilters: { id: FindingFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "bugs", label: "Bugs" },
   { id: "security", label: "Security" },
-  { id: "complexity", label: "Complexity" },
-  { id: "quality", label: "Quality" },
+
 ];
 const severityFilters: { id: SeverityFilter; label: string }[] = [
   { id: "all", label: "Any severity" },
@@ -146,15 +146,13 @@ async function readApiPayload(response: Response): Promise<unknown> {
 }
 
 function testFile(path: string) {
-  return /(^|\/)(tests?|__tests__)\/|(^|\/)test_|_test\.py$|\.(test|spec)\./i.test(path.replaceAll("\\", "/"));
+  return /(^|\/)(tests?|__tests__|fixtures?|__fixtures__)\/|(^|\/)test_|_test\.py$|\.(test|spec)\./i.test(path.replaceAll("\\", "/"));
 }
 
 function matchesFindingFilter(finding: Finding, filter: FindingFilter): boolean {
-  if (filter === "all") return true;
+  if (filter === "all") return ["bug", "security", "secret"].includes(finding.category);
   if (filter === "bugs") return finding.category === "bug";
-  if (filter === "security") return finding.category === "security" || finding.category === "secret";
-  if (filter === "complexity") return finding.category === "complexity";
-  return finding.category === "lint" || finding.category === "maintainability";
+  return finding.category === "security" || finding.category === "secret";
 }
 
 function getErrorMessage(payload: unknown): string {
@@ -243,7 +241,7 @@ export default function App() {
   const [providerKey, setProviderKey] = useState(() => readConnectionSettings().providerKey);
   const [repoUrl, setRepoUrl] = useState("");
   const [repoLabel, setRepoLabel] = useState("");
-  const [repo, setRepo] = useState<Ingest | null>(null);
+  const [repo, setRepo] = useState<RepositoryScan | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<Mode>("auto");
@@ -252,6 +250,7 @@ export default function App() {
   const [answer, setAnswer] = useState("");
   const [showTests, setShowTests] = useState(false);
   const [findings, setFindings] = useState<Finding[]>([]);
+  const [scanAvailable, setScanAvailable] = useState(false);
   const [findingFilter, setFindingFilter] = useState<FindingFilter>("all");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
@@ -394,14 +393,22 @@ export default function App() {
       );
       const payload = await readApiPayload(response);
       if (!response.ok) throw new Error(getErrorMessage(payload));
-      const loaded = payload as { messages: ChatEntry[]; source_available?: boolean };
+      const loaded = payload as {
+        messages: ChatEntry[];
+        source_available?: boolean;
+        scan_available?: boolean;
+        repository?: RepositoryScan | null;
+      };
+      const repository = loaded.scan_available === true ? loaded.repository ?? null : null;
       setExpired(loaded.source_available === false);
       setMessages(loaded.messages);
       setSessionId(session.id);
       setSessionTitle(session.title || "Saved conversation");
-      setRepo(null);
+      setRepoLabel("");
+      setRepo(repository);
       setShown(25);
-      setFindings([]);
+      setFindings(repository ? repository.static_findings : []);
+      setScanAvailable(repository !== null);
       setFindingFilter("all");
       setSeverityFilter("all");
       setAnswer("");
@@ -449,6 +456,7 @@ export default function App() {
       setRepo(data);
       setShown(25);
       setFindings(data.static_findings);
+      setScanAvailable(true);
       setTelemetry(data.telemetry);
       setStep("");
     } catch (caught) {
@@ -483,6 +491,7 @@ export default function App() {
           ...(repo ? { repo_id: repo.repo_id } : {}),
           ...(sessionId ? { session_id: sessionId } : {}),
           query: question,
+          include_tests: showTests,
           ...(mode === "auto" ? {} : { mode }),
         }),
       });
@@ -559,12 +568,22 @@ export default function App() {
     }
   }
 
-  const included = findings.filter(f => showTests || f.category === "secret" || !testFile(f.file));
+  const included = findings.filter(f => showTests || !testFile(f.file) || (f.category === "secret" && !f.rule?.startsWith("gitleaks:generic-")));
   const skipped = [...new Set([...(repo?.scanners_skipped ?? []), ...(telemetry?.scanners_skipped ?? [])])];
   const visibleFindings = included
     .filter((finding) => matchesFindingFilter(finding, findingFilter))
     .filter((finding) => severityFilter === "all" || finding.severity === severityFilter)
     .sort((left, right) => severityRank(left.severity) - severityRank(right.severity));
+
+  const suggestions = new Map<string, Finding[]>();
+  for (const finding of included) {
+    if (matchesFindingFilter(finding, "all")) continue;
+    if (severityFilter !== "all" && finding.severity !== severityFilter) continue;
+    const group = `${finding.rule || finding.category} · ${finding.file}`;
+    const items = suggestions.get(group) ?? [];
+    items.push(finding);
+    suggestions.set(group, items);
+  }
 
   return (
     <main className="shell" data-theme={dark ? "dark" : "light"}>
@@ -640,7 +659,7 @@ export default function App() {
 
         <section className="workbench">
           <aside className="findings-panel">
-            <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div><span className="count">{Math.min(shown, visibleFindings.length)} of {visibleFindings.length}</span></div>
+            <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div>{(repo || scanAvailable) && <span className="count">{Math.min(shown, visibleFindings.length)} of {visibleFindings.length}</span>}</div>
             {skipped.length > 0 && <details><summary>Skipped checks ({skipped.length})</summary>
               <ul>{skipped.map((reason, i) => <li key={i}>{reason}</li>)}</ul></details>}
             <nav className="finding-filters" aria-label="Filter findings">
@@ -664,9 +683,16 @@ export default function App() {
                   <pre id={`finding-${index}`}><code>{finding.evidence_snippet}</code></pre>
                   {finding.category === "complexity" && <div className="complexity"><div><b>Time</b><code>{finding.big_o_time ?? "Estimate unavailable"}</code></div><div><b>Space</b><code>{finding.big_o_space ?? "Estimate unavailable"}</code></div>{finding.what && <p><b>What</b> {finding.what}</p>}{finding.where && <p><b>Where</b> {finding.where}</p>}{finding.how && <p><b>How</b> {finding.how}</p>}{finding.assumptions && <p><b>Assumptions</b> {finding.assumptions}</p>}</div>}
                 </article>
-              )) : <div className="empty-state"><span className="empty-rule" /><p>{findings.length ? "No findings in this category." : "No findings were returned for this repository scan."}</p></div>}
+              )) : <div className="empty-state"><span className="empty-rule" /><p>{!repo && !scanAvailable ? "Scan report unavailable. The conversation is still available." : findings.length ? "No findings in this category." : "No findings were returned for this repository scan."}</p></div>}
             </div>
             {shown < visibleFindings.length && <button className="connection-save" type="button" onClick={() => setShown(n => n + 25)}>Show more</button>}
+            {suggestions.size > 0 && <details className="scanner-details">
+              <summary>Suggestions</summary>
+              {Array.from(suggestions, ([group, items]) => <details key={group}>
+                <summary>{group} ({items.length})</summary>
+                <ul>{items.map(f => <li key={f.line_start}>Line {f.line_start} · {f.category}: {f.explanation}</li>)}</ul>
+              </details>)}
+            </details>}
             {repo && (repo.scanners_ran.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p></details>}
           </aside>
 

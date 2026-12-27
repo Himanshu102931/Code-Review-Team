@@ -6,6 +6,7 @@ from pathlib import Path
 
 from app.config import get_settings
 from app.repo.loader import IngestedRepo
+from app.repo.python_calls import inspect_calls
 from app.schemas import Finding, Severity
 
 LANGUAGES = {
@@ -86,44 +87,6 @@ SYMBOL_TYPES = FUNCTION_TYPES | {
     "struct_item",
     "struct_specifier",
     "trait_item",
-}
-# Database / network style calls worth flagging when they repeat per loop iteration.
-SLOW_CALLS = {
-    "delete",
-    "download",
-    "exec_command",
-    "execute",
-    "executemany",
-    "fetch",
-    "fetchall",
-    "fetchmany",
-    "fetchone",
-    "get",
-    "http_get",
-    "http_post",
-    "post",
-    "put",
-    "query",
-    "request",
-    "send",
-}
-# Calls that append to a growing collection (memory scales with iterations).
-GROWING_CALLS = {
-    "add",
-    "add_all",
-    "append",
-    "collect",
-    "concat",
-    "emplace_back",
-    "extend",
-    "extend_from_slice",
-    "insert",
-    "push",
-    "push_back",
-    "put",
-    "put_if_absent",
-    "setdefault",
-    "unshift",
 }
 # Sorting calls per ecosystem: .sort()/sorted(), Arrays.sort, std::sort, qsort,
 # sort.Slice/sort.Strings, slices.Sort, toSorted(), sort_unstable().
@@ -222,6 +185,7 @@ def _finding(
     node,
     explanation: str,
     *,
+    rule: str,
     severity: Severity = Severity.MEDIUM,
     big_o_time: str | None = None,
     big_o_space: str | None = None,
@@ -242,6 +206,7 @@ def _finding(
         severity=severity,
         explanation=explanation,
         category="complexity",
+        rule=rule,
         big_o_time=big_o_time,
         big_o_space=big_o_space,
         what=what,
@@ -289,6 +254,7 @@ def _loop_bound(node, source: bytes) -> str:
 
 
 def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
+    io_calls = inspect_calls(source)[0] if relative.endswith(".py") else set()
     findings: list[Finding] = []
     for node in _walk(root):
         if len(findings) >= get_settings().max_static_findings:
@@ -311,10 +277,11 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                             "grows quadratically with that input.",
                             big_o_time="Estimated O(n^2) over the shared input",
                             big_o_space="O(1) auxiliary",
+                            rule="nested-loops",
                             what="Both loops walk the same collection or bound.",
                             how="Pre-index the inner lookup, memoise repeated work, or merge the "
                             "two traversals into one pass.",
-                            confidence="high",
+                            confidence="medium",
                             assumptions="Both loops share the bound "
                             f"`{inner_bound}`; assumes no early exit, break, or index reuse "
                             "escapes the product. Static estimate from loop structure, not a "
@@ -331,6 +298,7 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                             "the product of both iteration counts.",
                             big_o_time="Estimated O(n*m) over independent iteration counts",
                             big_o_space="O(1) auxiliary",
+                            rule="nested-loops",
                             what="Nested iteration over two input dimensions.",
                             how="Reduce repeated work, pre-index lookups, or combine the "
                             "traversals.",
@@ -346,38 +314,22 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
         if node.type in CALL_TYPES:
             name = _callee_name(node, source).lower()
             loop_depth = len(_enclosing_loops(node))
-            if name in SLOW_CALLS and loop_depth:
+            if (node.start_point.row + 1, node.start_point.column) in io_calls and loop_depth:
                 findings.append(
                     _finding(
                         relative,
                         source,
                         node,
                         f"`{name}` is called inside a loop and may repeat I/O for each iteration.",
-                        severity=Severity.HIGH,
+                        severity=Severity.MEDIUM,
                         big_o_time="Estimated O(n) calls, plus I/O latency per iteration",
                         big_o_space="O(1) auxiliary",
+                        rule="loop-io",
                         what="Repeated database or network work.",
                         how="Batch the operation or move it outside the loop when semantics allow.",
-                        confidence="high",
+                        confidence="medium",
                         assumptions="Assumes each call performs real I/O; the per-call latency "
                         "is not statically known. Estimate, not a proven bound.",
-                    )
-                )
-            elif name in GROWING_CALLS and loop_depth:
-                findings.append(
-                    _finding(
-                        relative,
-                        source,
-                        node,
-                        f"`{name}` grows a collection inside a loop, so memory use scales with "
-                        "the number of iterations.",
-                        big_o_time="Estimated O(n)",
-                        big_o_space="Estimated O(n) for the growing collection",
-                        what="A collection receives one or more entries per loop iteration.",
-                        how="Stream results or avoid retaining values that are no longer needed.",
-                        confidence="high",
-                        assumptions="Assumes entries are retained for the lifetime of the "
-                        "collection and not trimmed. Static estimate, not a proven bound.",
                     )
                 )
             elif name in SORT_CALLS:
@@ -389,6 +341,7 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         "Sorting requires O(n log n) time and may allocate O(n) auxiliary space.",
                         big_o_time="O(n log n) for comparison-based sorts (assumed)",
                         big_o_space="O(n) typical auxiliary space (assumed)",
+                        rule="sort",
                         what="Comparison-based sorting of the input collection.",
                         how=(
                             "Avoid sorting if order is unnecessary, or use a bounded "
@@ -420,6 +373,7 @@ def _complexity_findings(relative: str, source: bytes, root) -> list[Finding]:
                         severity=Severity.MEDIUM,
                         big_o_time="Input-dependent; recurrence not statically determined",
                         big_o_space="O(recursion depth)",
+                        rule="recursion",
                         what=f"Recursive invocation of `{function_name}`.",
                         how=(
                             "Prove a strict decreasing measure and bounded depth, or use iteration."
