@@ -66,6 +66,7 @@ class RepoIngestResponse(StrictModel):
     commit_sha: str
     file_count: int
     languages: list[str]
+    overview: str = ""
     static_findings: list[Finding]
     filters_applied: list[str]
     scanners_ran: list[str]
@@ -80,6 +81,7 @@ class AskRequest(StrictModel):
     session_id: str | None = Field(default=None, min_length=1, max_length=64)
     query: str = Field(min_length=1, max_length=12000)
     mode: ReviewMode | None = None
+    depth: Literal["quick", "in_depth"] | None = None
 
     @model_validator(mode="after")
     def require_repo_or_session(self) -> "AskRequest":
@@ -94,6 +96,7 @@ class AskResponse(StrictModel):
     findings: list[Finding]
     telemetry: Telemetry
     session_id: str | None = None
+    answer_source: Literal["readme", "code"] = "code"
 
 
 class AgentReviewRequest(StrictModel):
@@ -139,6 +142,7 @@ class SessionRepository(StrictModel):
     commit_sha: str
     file_count: int
     languages: list[str]
+    overview: str = ""
     static_findings: list[Finding]
     scanners_ran: list[str]
     scanners_skipped: list[str]

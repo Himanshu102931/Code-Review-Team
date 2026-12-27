@@ -26,7 +26,6 @@ from app.agents.models import resolve_model_plan
 from app.agents.team import REVIEW_GRAPH, HistoryEntry, ReviewInput
 from app.auth import AuthContext, authenticate
 from app.config import get_settings
-from app.repo.indexer import detect_language
 from app.repo.loader import (
     IngestedRepo,
     get_repo,
@@ -35,6 +34,7 @@ from app.repo.loader import (
     release_repo,
     retain_repo,
 )
+from app.repo.overview import load_overview, repository_languages
 from app.repo.static_checks import run_static_checks, scanner_availability
 from app.schemas import (
     AgentReviewRequest,
@@ -165,15 +165,21 @@ async def ingest_repository(
             status_code=503,
             detail="Required system tool is unavailable",
         ) from error
+    ingested_ms = int((time.perf_counter() - started) * 1000)
     # Content deduplication may share a repo id across users; ownership is per key.
     store.record_repo_owner(repo.repo_id, auth.key_id)
     if rescan:
         (repo.root.parent / "static_report.json").unlink(missing_ok=True)
     report = await asyncio.to_thread(run_static_checks, repo)
-    languages = sorted(
-        language
-        for language in (detect_language(relative) for relative in repo.files)
-        if language is not None
+    scanned_ms = int((time.perf_counter() - started) * 1000)
+    languages = repository_languages(repo)
+    overview = await asyncio.to_thread(load_overview, repo, report.redactor, languages)
+    logger.info(
+        "ingest timing: ingest_ms=%s scan_ms=%s overview_ms=%s cache_hit=%s",
+        ingested_ms,
+        scanned_ms - ingested_ms,
+        int((time.perf_counter() - started) * 1000) - scanned_ms,
+        repo.cache_hit or report.cache_hit,
     )
     telemetry = Telemetry(
         latency_ms=int((time.perf_counter() - started) * 1000),
@@ -188,6 +194,7 @@ async def ingest_repository(
         commit_sha=repo.commit_sha,
         file_count=len(repo.files),
         languages=languages,
+        overview=overview,
         static_findings=report.findings,
         filters_applied=list(repo.filters_applied),
         scanners_ran=report.scanners_ran,

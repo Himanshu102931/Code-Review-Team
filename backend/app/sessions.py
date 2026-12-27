@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from app import store
 from app.auth import AuthContext, authenticate
 from app.db import connection
-from app.repo.indexer import detect_language
 from app.repo.loader import get_repo
+from app.repo.overview import load_overview, repository_languages
 from app.repo.static_checks import read_cached_report
 from app.schemas import (
     ChatMessage,
@@ -60,16 +60,14 @@ def _cached_repository(repo_id: str, key_id: str) -> SessionRepository | None:
     report = read_cached_report(repo)
     if report is None:
         return None
-    languages = sorted(
-        language
-        for language in (detect_language(relative) for relative in repo.files)
-        if language is not None
-    )
+    languages = repository_languages(repo)
+    overview = load_overview(repo, report.redactor, languages)
     return SessionRepository(
         repo_id=repo.repo_id,
         commit_sha=repo.commit_sha,
         file_count=len(repo.files),
         languages=languages,
+        overview=overview,
         static_findings=report.findings,
         scanners_ran=report.scanners_ran,
         scanners_skipped=report.scanners_skipped,

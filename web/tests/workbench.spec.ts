@@ -1,4 +1,11 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+async function connect(page: Page, key = "synthetic") {
+  await page.getByText("API connection").click();
+  await page.getByLabel("Service API key").fill(key);
+  await page.getByText("Save settings").click();
+  await expect(page.locator(".connection-panel")).toHaveCount(0);
+}
 
 test("dark controls, connection, pagination and question submission", async ({ page, baseURL }) => {
   const findings = Array.from({ length: 51 }, (_, i) => ({
@@ -39,19 +46,28 @@ test("dark controls, connection, pagination and question submission", async ({ p
   await expect(page.getByText(/Service key accepted/)).toBeVisible();
   await page.getByText("API connection").click();
   await page.getByText("Analyze \u2192").click();
-  await expect(page.locator("article")).toHaveCount(25);
-  await expect(page.getByText("51 of 51")).toHaveCount(0);
-  await expect(page.getByText("25 of 51")).toBeVisible();
+  await expect(page.getByRole("heading", {name: "Repository overview"})).toBeVisible();
+  await expect(page.getByText("View findings \u2192")).toBeVisible();
+  await expect(page.locator("article")).toHaveCount(0);
+  await page.getByText("View findings \u2192").click();
+  await expect(page.getByRole("button", {name: "Summary", exact: true})).toBeVisible();
+  await expect(page.getByRole("button", {name: "Detailed findings", exact: true})).toBeVisible();
+  await page.getByRole("button", {name: "Detailed findings", exact: true}).click();
+  await expect(page.locator("article")).toHaveCount(10);
+  await expect(page.getByText("1\u201310 of 51")).toBeVisible();
+  await expect(page.getByText("Page 1 of 6")).toBeVisible();
   await expect(page.getByText("Suggestions", {exact:true})).toBeVisible();
   await expect(page.getByText(/Suggestion only/)).toBeHidden();
   await expect(page.getByText(/secret.*test/i).first()).toBeVisible();
-  await page.getByLabel("Show tests").check();
-  await expect(page.getByText("25 of 52")).toBeVisible();
-  await page.getByLabel("Show tests").uncheck();
-  await page.getByText("Show more").click();
-  await expect(page.locator("article")).toHaveCount(50);
+  await page.getByRole("button", {name: "Next"}).click();
+  await expect(page.getByText("11\u201320 of 51")).toBeVisible();
+  await expect(page.getByRole("button", {name: "Previous"})).toBeEnabled();
   await page.getByLabel("Filter by severity").selectOption("low");
-  await expect(page.locator("article")).toHaveCount(25);
+  await expect(page.getByText("1\u201310 of 50", {exact: true})).toBeVisible();
+  await expect(page.getByRole("button", {name: "Previous"})).toBeDisabled();
+  await page.getByLabel("Show tests").check();
+  await expect(page.getByText("1\u201310 of 51", {exact: true})).toBeVisible();
+  await page.getByLabel("Show tests").uncheck();
   const box = page.getByLabel("Ask about this repository");
   await expect(box).toHaveCSS("color", "rgb(241, 238, 231)");
   await box.fill("Explain");
@@ -60,13 +76,14 @@ test("dark controls, connection, pagination and question submission", async ({ p
   await box.press("Enter");
   await expect(box).toHaveValue("Explain\n");
   expect(sent[0]).not.toHaveProperty("mode");
+  expect(sent[0].depth).toBe("quick");
   await page.getByLabel("Review mode").selectOption("summary");
   await box.press("Enter");
   await expect(page.getByText("Received",{exact:true})).toBeVisible();
   await expect(page.locator(".assistant strong").first()).toHaveText("Received");
   await expect(page.locator(".assistant img")).toHaveCount(0);
   await expect(page.getByText("Answer findings (1)")).toBeVisible();
-  await expect(page.locator(".findings-list article")).toHaveCount(25);
+  await expect(page.locator(".findings-list article")).toHaveCount(10);
   expect(sent[1].mode).toBe("summary");
 });
 
@@ -99,12 +116,14 @@ test("saved sessions restore cached scan reports and distinguish unavailable sca
   };
   const scanA = {
     repo_id: "repo-a", commit_sha: "aaaaaaaaaaaa", file_count: 2, languages: ["python"],
+    overview: "Project A is a small Python service that validates catalog records before they are published.",
     static_findings: [findingA, fixtureA, suggestionA],
     scanners_ran: ["gitleaks", "ruff", "bandit"],
     scanners_skipped: ["A skipped semgrep", "A skipped oxlint"], cache_hit: true,
   };
   const scanB = {
     repo_id: "repo-b", commit_sha: "bbbbbbbbbbbb", file_count: 1, languages: ["python"],
+    overview: "Project B listens for catalog updates and forwards them to a regional queue.",
     static_findings: [findingB], scanners_ran: ["ruff"],
     scanners_skipped: ["B skipped check"], cache_hit: true,
   };
@@ -164,14 +183,19 @@ test("saved sessions restore cached scan reports and distinguish unavailable sca
   await page.getByLabel("Service API key").fill("fixture-key");
   await page.getByLabel(/Remember keys/).check();
   await page.getByText("Save settings").click();
-  await page.getByText("API connection").click();
+  await expect(page.locator(".connection-panel")).toHaveCount(0);
 
   await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/a");
   await page.getByText("Analyze \u2192").click();
-  await expect(page.getByText("1 of 1")).toBeVisible();
+  await expect(page.getByText("Project A is a small Python service")).toBeVisible();
+  await expect(page.getByText("Skipped checks (2)")).toBeVisible();
+  await page.getByText("View findings \u2192").click();
+  await expect(page.getByText("2 scanner findings in a partial scan")).toBeVisible();
+  await page.getByRole("button", {name: "Open detailed findings"}).click();
+  await expect(page.locator(".findings-list article")).toHaveCount(1);
   await expect(page.getByText("A production finding")).toBeVisible();
   await page.getByLabel("Show tests").check();
-  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.locator(".findings-list article")).toHaveCount(2);
   await expect(page.getByText("A fixture finding")).toBeVisible();
   const box = page.getByLabel("Ask about this repository");
   await box.fill("Question A");
@@ -181,6 +205,9 @@ test("saved sessions restore cached scan reports and distinguish unavailable sca
 
   await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/b");
   await page.getByText("Analyze \u2192").click();
+  await expect(page.getByText("Project B listens for catalog updates")).toBeVisible();
+  await page.getByText("View findings \u2192").click();
+  await page.getByRole("button", {name: "Open detailed findings"}).click();
   await expect(page.getByText("B production finding")).toBeVisible();
   await expect(page.getByText("A fixture finding")).toHaveCount(0);
   await box.fill("Question B");
@@ -190,12 +217,19 @@ test("saved sessions restore cached scan reports and distinguish unavailable sca
   await page.getByRole("button", { name: "Sessions" }).click();
   await page.locator(".history-item", { hasText: "Session B" }).click();
   await expect(page.getByText("Answer B", { exact: true })).toBeVisible();
+  await page.getByText("View findings \u2192").click();
+  await page.getByRole("button", { name: "Detailed findings", exact: true }).click();
   await expect(page.getByText("B production finding")).toBeVisible();
   await expect(page.locator(".repo-strip")).toContainText("bbbbbbbbbbbb");
 
   await page.getByRole("button", { name: "Sessions" }).click();
   await page.locator(".history-item", { hasText: "Session A" }).click();
-  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.getByText("Project A is a small Python service")).toBeVisible();
+  await page.getByText("View findings \u2192").click();
+  await page.getByRole("button", {name: "Open detailed findings"}).click();
+  await expect(page.locator(".findings-list article")).toHaveCount(1);
+  await page.getByLabel("Show tests").check();
+  await expect(page.locator(".findings-list article")).toHaveCount(2);
   await expect(page.getByText("A fixture finding")).toBeVisible();
   await expect(page.getByText("B production finding")).toHaveCount(0);
   await expect(page.locator(".repo-strip")).toContainText("aaaaaaaaaaaa");
@@ -215,12 +249,15 @@ test("saved sessions restore cached scan reports and distinguish unavailable sca
   await page.reload();
   await page.getByRole("button", { name: "Sessions" }).click();
   await page.locator(".history-item", { hasText: "Session A" }).click();
-  await expect(page.getByText("1 of 1")).toBeVisible();
+  await expect(page.getByText("Project A is a small Python service")).toBeVisible();
+  await page.getByText("View findings \u2192").click();
+  await page.getByRole("button", {name: "Open detailed findings"}).click();
+  await expect(page.locator(".findings-list article")).toHaveCount(1);
   await expect(page.getByText("A production finding")).toBeVisible();
   await expect(page.getByText("A fixture finding")).toHaveCount(0);
   await expect(page.locator(".repo-strip")).toContainText("aaaaaaaaaaaa");
   await page.getByLabel("Show tests").check();
-  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.locator(".findings-list article")).toHaveCount(2);
   await expect(page.getByText("A fixture finding")).toBeVisible();
   await expect(page.getByText("Skipped checks (2)")).toBeVisible();
 
@@ -228,7 +265,6 @@ test("saved sessions restore cached scan reports and distinguish unavailable sca
   await page.locator(".history-item", { hasText: "Session C" }).click();
   await expect(page.getByText("Answer C", { exact: true })).toBeVisible();
   await expect(page.getByText(/Scan report unavailable/)).toBeVisible();
-  await expect(page.getByText("No findings were returned for this repository scan.")).toHaveCount(0);
   await expect(page.getByText("A fixture finding")).toHaveCount(0);
   await expect(page.getByText("A production finding")).toHaveCount(0);
   await expect(page.getByText("Skipped checks (2)")).toHaveCount(0);
@@ -242,8 +278,11 @@ test("credentials are opt-in, forgettable and origin-bound", async ({page}) => {
   await key.fill("fixture");
   await page.getByText("Save settings").click();
   expect(await page.evaluate(() => sessionStorage.length)).toBe(0);
+  await expect(page.locator(".connection-panel")).toHaveCount(0);
+  await page.getByText("API connection").click();
   await page.getByLabel(/Remember keys/).check();
   await page.getByText("Save settings").click();
+  await expect(page.locator(".connection-panel")).toHaveCount(0);
   await page.reload();
   await page.getByText("API connection").click();
   await expect(key).toHaveValue("fixture");
@@ -255,6 +294,28 @@ test("credentials are opt-in, forgettable and origin-bound", async ({page}) => {
   await expect(key).toHaveValue("");
   await page.getByText("Check connection").click();
   await expect(page.getByText(/only on loopback/)).toBeVisible();
+});
+
+test("settings panel closes on save, outside click and Escape, but stays open on failed save", async ({page}) => {
+  await page.goto("/");
+  await page.getByText("API connection").click();
+  await page.getByLabel("Service API key").fill("fixture-key");
+  await page.getByLabel("Backend API address").fill("http://example.org");
+  await page.getByText("Save settings").click();
+  await expect(page.getByText(/only on loopback/)).toBeVisible();
+  await expect(page.locator(".connection-panel")).toBeVisible();
+
+  await page.getByLabel("Backend API address").fill(page.url().replace(/\/$/, ""));
+  await page.getByText("Save settings").click();
+  await expect(page.locator(".connection-panel")).toHaveCount(0);
+
+  await page.getByText("API connection").click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".connection-panel")).toHaveCount(0);
+
+  await page.getByText("API connection").click();
+  await page.mouse.click(10, 450);
+  await expect(page.locator(".connection-panel")).toHaveCount(0);
 });
 
 test("mobile connection panel and incomplete review recovery", async ({page}) => {
@@ -326,4 +387,142 @@ test("saved session with stale source keeps conversation and asks for re-analysi
   await expect(page.getByText(/Analyze the same repository revision/)).toBeVisible();
   await expect(page.getByLabel("Ask about this repository")).toBeDisabled();
   await expect(page.getByRole("button", { name: "Send question" })).toBeDisabled();
+});
+
+test("50 findings paginate by 10 after filters and keep critical findings discoverable from the overview", async ({page}) => {
+  const findings = Array.from({ length: 50 }, (_, i) => ({
+    category: "bug", severity: i < 2 ? "critical" : "medium", file: `src/mod${i}.py`,
+    line_start: i + 1, line_end: i + 1, evidence_snippet: "value = 1",
+    explanation: `Finding ${i}`,
+  }));
+  const telemetry = { latency_ms: 1, llm_calls: 0, cache_hit: false };
+  await page.route("https://fonts.**/*", route => route.abort());
+  await page.route("**/v1/repos/ingest", route => route.fulfill({ json: {
+    repo_id: "fixture", commit_sha: "0123456789", file_count: 50, languages: ["python"],
+    overview: "A compact overview of the analyzed repository generated locally from its README.",
+    static_findings: findings, scanners_ran: ["gitleaks", "ruff"],
+    scanners_skipped: ["semgrep unavailable"], telemetry,
+  }}));
+  await page.goto("/");
+  await connect(page);
+  await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+  await page.getByText("Analyze \u2192").click();
+  await expect(page.getByText("A compact overview of the analyzed repository")).toBeVisible();
+  await expect(page.getByText("2 critical findings")).toBeVisible();
+  await expect(page.getByText("Skipped checks (1)")).toBeVisible();
+  await page.getByText("2 critical findings").click();
+  await expect(page.locator(".findings-list article")).toHaveCount(2);
+  await expect(page.getByLabel("Filter by severity")).toHaveValue("critical");
+
+  await page.getByLabel("Filter by severity").selectOption("all");
+  await expect(page.getByText("1\u201310 of 50")).toBeVisible();
+  await expect(page.locator(".findings-list article")).toHaveCount(10);
+  const initialHeight = await page.evaluate(() => document.documentElement.scrollHeight);
+  for (let current = 1; current < 5; current++) {
+    await page.getByRole("button", { name: "Next" }).click();
+    await expect(page.getByText(`Page ${current + 1} of 5`)).toBeVisible();
+    await expect(page.locator(".findings-list article")).toHaveCount(10);
+  }
+  await expect(page.getByText("41\u201350 of 50")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Next" })).toBeDisabled();
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(initialHeight);
+
+  await page.getByLabel("Filter by severity").selectOption("medium");
+  await expect(page.getByText("1\u201310 of 48")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Previous" })).toBeDisabled();
+  await page.getByRole("button", { name: "Summary", exact: true }).click();
+  await expect(page.getByText("50 scanner findings in a partial scan")).toBeVisible();
+  await expect(page.getByText("Highest priority: 2 critical, 0 high severity")).toBeVisible();
+});
+
+test("suggested questions submit once and answer depth defaults to Quick README with code fallback", async ({page}) => {
+  const telemetry = { latency_ms: 1, llm_calls: 1, cache_hit: false };
+  const requests: Record<string, unknown>[] = [];
+  await page.route("https://fonts.**/*", route => route.abort());
+  await page.route("**/v1/repos/ingest", route => route.fulfill({ json: {
+    repo_id: "fixture", commit_sha: "0123456789", file_count: 2, languages: ["python"],
+    overview: "A small repository overview.",
+    static_findings: [], scanners_ran: ["gitleaks"], scanners_skipped: [], telemetry,
+  }}));
+  await page.route("**/v1/agent/ask", route => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    requests.push(body);
+    const isQuick = body.depth === "quick";
+    return route.fulfill({ contentType: "text/event-stream", body: "event: result\ndata: " + JSON.stringify({
+      answer: isQuick ? "From README: a compact service." : "Confirmed in src/main.py line 4.",
+      findings: [], telemetry, answer_source: isQuick ? "readme" : "code",
+    }) + "\n\n" });
+  });
+  await page.goto("/");
+  await connect(page);
+  await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+  await page.getByText("Analyze \u2192").click();
+  await expect(page.getByRole("button", {name: "Quick \u00b7 README"})).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("Review mode").locator("option", { hasText: "Big-O" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "What does this project implement?" }).click();
+  await expect(page.getByText("From README: a compact service.")).toBeVisible();
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    query: "What does this project implement?", depth: "quick",
+  });
+  await expect(page.getByText("From README \u00b7 not checked against code")).toBeVisible();
+
+  await page.getByRole("button", { name: "Search the code" }).click();
+  await expect(page.getByText("Confirmed in src/main.py line 4.")).toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toMatchObject({
+    query: "What does this project implement?", depth: "in_depth",
+  });
+  await expect(page.getByText("From README \u00b7 not checked against code")).toHaveCount(1);
+
+  await page.getByLabel("Review mode").selectOption("security");
+  await expect(page.getByRole("button", {name: "In-depth \u00b7 Code"})).toHaveAttribute("aria-pressed", "true");
+});
+
+test("question input stays above the fold on laptops and chat history scrolls independently", async ({page}) => {
+  const telemetry = { latency_ms: 1, llm_calls: 0, cache_hit: false };
+  const findings = Array.from({ length: 20 }, (_, i) => ({
+    category: "bug", severity: "medium", file: "app.py", line_start: i + 1, line_end: i + 1,
+    evidence_snippet: "pass", explanation: "Finding",
+  }));
+  await page.route("https://fonts.**/*", route => route.abort());
+  await page.route("**/v1/repos/ingest", route => route.fulfill({ json: {
+    repo_id: "fixture", commit_sha: "0123456789", file_count: 1, languages: ["python"],
+    overview: "Short local overview from the README of this repository.",
+    static_findings: findings, scanners_ran: ["gitleaks"], scanners_skipped: [], telemetry,
+  }}));
+  for (const viewport of [{ width: 1366, height: 768 }, { width: 1920, height: 1080 }]) {
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+    await connect(page);
+    await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+    await page.getByText("Analyze \u2192").click();
+    const box = page.getByLabel("Ask about this repository");
+    await expect(box).toBeVisible();
+    const bounds = await box.boundingBox();
+    expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(viewport.height);
+    await expect(page.getByRole("button", { name: "Send question" })).toBeVisible();
+    await box.fill("Draft preserved");
+    await page.getByText("API connection").click();
+    await expect(page.getByLabel("Service API key")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(box).toHaveValue("Draft preserved");
+    await page.evaluate(() => {
+      const body = document.querySelector(".chat-body") as HTMLElement;
+      body.scrollTop = body.scrollHeight;
+    });
+    const scrollable = await page.locator(".chat-body").evaluate(el => el.scrollHeight > el.clientHeight);
+    if (scrollable) {
+      await expect(page.getByLabel("Ask about this repository")).toBeVisible();
+    }
+  }
+
+  await page.setViewportSize({ width: 360, height: 700 });
+  await page.goto("/");
+  await connect(page);
+  await page.getByLabel("Public GitHub repository URL").fill("https://github.com/example/demo");
+  await page.getByText("Analyze \u2192").click();
+  await expect(page.locator(".ask-form")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
 });

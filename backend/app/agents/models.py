@@ -47,6 +47,9 @@ def _google(name: str, api_key: str) -> GoogleModel:
 
 
 def _gemini_models(settings: Settings, role: str, api_key: str) -> list[tuple[str, object]]:
+    if role == "quick":
+        name = settings.gemini_router_model
+        return [(f"gemini:{name}", _google(name, api_key))]
     primary = settings.gemini_router_model if role == "router" else settings.gemini_primary_model
     fallback = settings.gemini_fallback_model
     if fallback == primary:
@@ -79,6 +82,8 @@ def _configured_models(
                 settings, role, settings.gemini_api_key.get_secret_value()
             )
         )
+    if role == "quick" and models:
+        return models
     if settings.groq_api_key and settings.groq_api_key.get_secret_value().strip():
         models.append(
             (

@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import Markdown from "react-markdown";
 
@@ -36,6 +36,7 @@ type RepositoryScan = {
   commit_sha: string;
   file_count: number;
   languages: string[];
+  overview?: string;
   static_findings: Finding[];
   scanners_ran: string[];
   scanners_skipped: string[];
@@ -48,9 +49,18 @@ type ReviewResult = {
   findings: Finding[];
   session_id?: string | null;
   telemetry: Telemetry;
+  answer_source?: "readme" | "code";
 };
 type Mode = "auto" | "summary" | "bugs" | "security" | "complexity" | "qa" | "full_review";
-type ChatEntry = { role: "user" | "assistant"; content: string; findings?: Finding[] };
+type Depth = "quick" | "in_depth";
+type FindingsView = "summary" | "detailed";
+type ChatEntry = {
+  role: "user" | "assistant";
+  content: string;
+  findings?: Finding[];
+  source?: "readme" | "code";
+  question?: string;
+};
 type ConnectionSettings = {
   apiBase: string;
   apiKey: string;
@@ -70,7 +80,8 @@ type Session = {
 
 const progress: Record<string, string> = {
   accepted: "Review accepted", routing: "Selecting review mode", static_scan: "Checking source files",
-  analysis_analysis: "Reviewing code", complexity_analysis: "Estimating complexity",
+  quick_readme: "Checking README", analysis_analysis: "Reviewing code",
+  complexity_analysis: "Estimating complexity",
 };
 
 const modes: { id: Mode; label: string }[] = [
@@ -78,9 +89,10 @@ const modes: { id: Mode; label: string }[] = [
   { id: "summary", label: "Overview" },
   { id: "bugs", label: "Bugs" },
   { id: "security", label: "Security" },
-  { id: "complexity", label: "Big-O" },
   { id: "full_review", label: "Full report" },
 ];
+const PAGE_SIZE = 10;
+const severityOrder: Severity[] = ["critical", "high", "medium", "low", "info"];
 const findingFilters: { id: FindingFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "bugs", label: "Bugs" },
@@ -245,6 +257,7 @@ export default function App() {
   const [file, setFile] = useState<File | null>(null);
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<Mode>("auto");
+  const [depth, setDepth] = useState<Depth>("quick");
   const [dark, setDark] = useState(false);
   const [messages, setMessages] = useState<ChatEntry[]>([]);
   const [answer, setAnswer] = useState("");
@@ -253,8 +266,10 @@ export default function App() {
   const [scanAvailable, setScanAvailable] = useState(false);
   const [findingFilter, setFindingFilter] = useState<FindingFilter>("all");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
+  const [findingsOpen, setFindingsOpen] = useState(false);
+  const [findingsView, setFindingsView] = useState<FindingsView>("summary");
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
-  const [shown, setShown] = useState(25);
+  const [page, setPage] = useState(0);
   const [checking, setChecking] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState("");
   const [busy, setBusy] = useState(false);
@@ -265,7 +280,11 @@ export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const reviewController = useRef<AbortController | null>(null);
+  const submitting = useRef(false);
+  const settingsMenu = useRef<HTMLDivElement>(null);
+  const settingsPanel = useRef<HTMLDivElement>(null);
   const [expired, setExpired] = useState(false);
   const [rescan, setRescan] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -273,6 +292,25 @@ export default function App() {
   const [connectionSaved, setConnectionSaved] = useState(() => readConnectionSettings().saved);
   const trustedOrigin = useRef(localUI ? localOrigin : window.location.origin);
   const automaticLogin = localUI && apiBase === localOrigin && !apiKey.trim();
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    function onPointerDown(event: MouseEvent) {
+      const target = event.target as Node;
+      if (!settingsMenu.current?.contains(target) && !settingsPanel.current?.contains(target)) {
+        setSettingsOpen(false);
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setSettingsOpen(false);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [settingsOpen]);
 
   function backendOrigin() {
     let url: URL;
@@ -320,6 +358,7 @@ export default function App() {
       setApiKey(settings.apiKey);
       setProviderKey(settings.providerKey);
       setConnectionStatus("");
+      setSettingsOpen(false);
     } catch (error) {
       setConnectionStatus(error instanceof Error ? error.message : "Could not save settings.");
     }
@@ -406,11 +445,14 @@ export default function App() {
       setSessionTitle(session.title || "Saved conversation");
       setRepoLabel("");
       setRepo(repository);
-      setShown(25);
+      setPage(0);
       setFindings(repository ? repository.static_findings : []);
       setScanAvailable(repository !== null);
       setFindingFilter("all");
       setSeverityFilter("all");
+      setShowTests(false);
+      setFindingsOpen(false);
+      setFindingsView("summary");
       setAnswer("");
       setTelemetry(null);
       setHistoryOpen(false);
@@ -454,9 +496,14 @@ export default function App() {
       setSessionId("");
       setSessionTitle("");
       setRepo(data);
-      setShown(25);
+      setPage(0);
       setFindings(data.static_findings);
       setScanAvailable(true);
+      setFindingFilter("all");
+      setSeverityFilter("all");
+      setShowTests(false);
+      setFindingsOpen(false);
+      setFindingsView("summary");
       setTelemetry(data.telemetry);
       setStep("");
     } catch (caught) {
@@ -467,13 +514,15 @@ export default function App() {
     }
   }
 
-  async function ask(event: FormEvent) {
-    event.preventDefault();
-    const question = query.trim();
-    if (!question || (!repo && !sessionId) || busy || expired) return;
+  async function submitQuestion(question: string, overrideDepth?: Depth) {
+    const trimmed = question.trim();
+    const rawDraft = question;
+    if (!trimmed || (!repo && !sessionId) || busy || submitting.current || expired) return;
+    submitting.current = true;
+    const usedDepth = overrideDepth ?? depth;
     setError("");
     setQuery("");
-    setMessages((current) => [...current, { role: "user", content: question }]);
+    setMessages((current) => [...current, { role: "user", content: trimmed }]);
     setAnswer("");
     setBusy(true);
     setStep("Preparing relevant evidence");
@@ -490,9 +539,10 @@ export default function App() {
         body: JSON.stringify({
           ...(repo ? { repo_id: repo.repo_id } : {}),
           ...(sessionId ? { session_id: sessionId } : {}),
-          query: question,
+          query: trimmed,
           include_tests: showTests,
           ...(mode === "auto" ? {} : { mode }),
+          depth: usedDepth,
         }),
       });
       if (!response.ok) {
@@ -533,8 +583,14 @@ export default function App() {
               setAnswer(result.answer);
               setTelemetry(result.telemetry);
               if (result.session_id) setSessionId(result.session_id);
-              if (!sessionTitle) setSessionTitle(question.slice(0, 80));
-              setMessages((current) => [...current, { role: "assistant", content: result.answer, findings: result.findings }]);
+              if (!sessionTitle) setSessionTitle(trimmed.slice(0, 80));
+              setMessages((current) => [...current, {
+                role: "assistant",
+                content: result.answer,
+                findings: result.findings,
+                source: result.answer_source,
+                question: trimmed,
+              }]);
               void refreshSessions(headers()).catch(() => undefined);
               setStep("");
               void reader.cancel().catch(() => undefined);
@@ -553,7 +609,7 @@ export default function App() {
       }
       throw new Error("The review ended before a result arrived. Please retry.");
     } catch (caught) {
-      setQuery(query);
+      setQuery(rawDraft);
       setMessages(current => current.slice(0, -1));
       setAnswer("");
       setError(controller.signal.aborted
@@ -561,11 +617,17 @@ export default function App() {
         : requestErrorMessage(caught, "Review request failed.", apiBase));
       setStep("");
     } finally {
+      submitting.current = false;
       clearTimeout(timeout);
       controller.abort();
       reviewController.current = null;
       setBusy(false);
     }
+  }
+
+  function ask(event: FormEvent) {
+    event.preventDefault();
+    void submitQuestion(query);
   }
 
   const included = findings.filter(f => showTests || !testFile(f.file) || (f.category === "secret" && !f.rule?.startsWith("gitleaks:generic-")));
@@ -574,6 +636,23 @@ export default function App() {
     .filter((finding) => matchesFindingFilter(finding, findingFilter))
     .filter((finding) => severityFilter === "all" || finding.severity === severityFilter)
     .sort((left, right) => severityRank(left.severity) - severityRank(right.severity));
+
+  const totalPages = Math.max(1, Math.ceil(visibleFindings.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages - 1);
+  const pageFindings = visibleFindings.slice(
+    currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE
+  );
+  const firstShown = visibleFindings.length ? currentPage * PAGE_SIZE + 1 : 0;
+  const lastShown = Math.min((currentPage + 1) * PAGE_SIZE, visibleFindings.length);
+  const criticalCount = included.filter((finding) => finding.severity === "critical").length;
+  const highCount = included.filter((finding) => finding.severity === "high").length;
+  const severityCounts = severityOrder
+    .map((severity) => ({ severity, count: included.filter((f) => f.severity === severity).length }))
+    .filter((item) => item.count > 0);
+  const summaryTop = [...included]
+    .sort((left, right) => severityRank(left.severity) - severityRank(right.severity))
+    .slice(0, 3);
+  const suggestionTotal = included.filter((finding) => !matchesFindingFilter(finding, "all")).length;
 
   const suggestions = new Map<string, Finding[]>();
   for (const finding of included) {
@@ -585,6 +664,14 @@ export default function App() {
     suggestions.set(group, items);
   }
 
+  function openFindings(view: FindingsView, severity: SeverityFilter = "all") {
+    setFindingsOpen(true);
+    setFindingsView(view);
+    setFindingFilter("all");
+    setSeverityFilter(severity);
+    setPage(0);
+  }
+
   return (
     <main className="shell" data-theme={dark ? "dark" : "light"}>
       <header className="topbar">
@@ -592,9 +679,9 @@ export default function App() {
           <span className="brand-mark">CRT</span>
           <span>Code Review Team</span>
         </a>
-        <details className="connection-menu">
-          <summary>API connection</summary>
-          <div className="connection-panel">
+        <div className="connection-menu" ref={settingsMenu}>
+          <button type="button" className="connection-menu-toggle" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}>API connection</button>
+          {settingsOpen && <div className="connection-panel" ref={settingsPanel} role="dialog" aria-label="API connection settings">
             <label>Backend API address<input value={apiBase} onChange={(event) => { setApiBase(event.target.value); setApiKey(""); setProviderKey(""); markConnectionChanged(); }} /></label>
             <label>Service API key<input placeholder={automaticLogin ? "Automatic on this computer" : ""} type="password" autoComplete="off" value={apiKey} onChange={(event) => { setApiKey(event.target.value); markConnectionChanged(); }} /></label>
             <div className="provider-row">
@@ -610,8 +697,8 @@ export default function App() {
               {connectionSaved && <span role="status">{remember ? "Saved for this tab" : "Saved until reload"}</span>}
             </div>
             {connectionStatus && <p role="status">{connectionStatus}</p>}
-          </div>
-        </details>
+          </div>}
+        </div>
         <button className="theme-button" type="button" onClick={() => setDark((current) => !current)} aria-pressed={dark}>{dark ? "Light" : "Dark"}</button>
         <button className="history-button" type="button" onClick={toggleHistory} disabled={historyBusy || busy} aria-expanded={historyOpen}>
           {historyBusy ? "Loading…" : historyOpen ? "Close history" : "Sessions"}
@@ -659,48 +746,78 @@ export default function App() {
 
         <section className="workbench">
           <aside className="findings-panel">
-            <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Findings</h2></div>{(repo || scanAvailable) && <span className="count">{Math.min(shown, visibleFindings.length)} of {visibleFindings.length}</span>}</div>
-            {skipped.length > 0 && <details><summary>Skipped checks ({skipped.length})</summary>
-              <ul>{skipped.map((reason, i) => <li key={i}>{reason}</li>)}</ul></details>}
-            <nav className="finding-filters" aria-label="Filter findings">
-              {findingFilters.map((filter) => {
-                const count = included.filter((finding) => matchesFindingFilter(finding, filter.id)).length;
-                return <button key={filter.id} type="button" className={findingFilter === filter.id ? "finding-filter active" : "finding-filter"} aria-pressed={findingFilter === filter.id} onClick={() => { setFindingFilter(filter.id); setShown(25); }}>{filter.label}<span>{count}</span></button>;
-              })}
-            </nav>
-            <label className="severity-select">Severity
-              <select aria-label="Filter by severity" value={severityFilter} onChange={(event) => { setSeverityFilter(event.target.value as SeverityFilter); setShown(25); }}>
-                {severityFilters.map((filter) => <option key={filter.id} value={filter.id}>{filter.label}</option>)}
-              </select>
-            </label>
-            <label className="severity-select"><input type="checkbox" checked={showTests} onChange={e => { setShowTests(e.target.checked); setShown(25); }} />Show tests</label>
-            <div className="findings-list">
-              {visibleFindings.length ? visibleFindings.slice(0, shown).map((finding, index) => (
-                <article className="finding" key={`${finding.file}:${finding.line_start}:${index}`}>
-                  <div className="finding-top"><span className={`severity ${finding.severity}`}>{finding.severity}</span><span className="category">{finding.category}{["complexity", "maintainability", "lint"].includes(finding.category) && " advisory"}{testFile(finding.file) && " · test"}</span></div>
-                  <a className="file-cite" href={`#finding-${index}`}>{finding.file}:{finding.line_start}{finding.line_end !== finding.line_start ? `–${finding.line_end}` : ""}</a>
-                  <p>{finding.explanation}</p>
-                  <pre id={`finding-${index}`}><code>{finding.evidence_snippet}</code></pre>
-                  {finding.category === "complexity" && <div className="complexity"><div><b>Time</b><code>{finding.big_o_time ?? "Estimate unavailable"}</code></div><div><b>Space</b><code>{finding.big_o_space ?? "Estimate unavailable"}</code></div>{finding.what && <p><b>What</b> {finding.what}</p>}{finding.where && <p><b>Where</b> {finding.where}</p>}{finding.how && <p><b>How</b> {finding.how}</p>}{finding.assumptions && <p><b>Assumptions</b> {finding.assumptions}</p>}</div>}
-                </article>
-              )) : <div className="empty-state"><span className="empty-rule" /><p>{!repo && !scanAvailable ? "Scan report unavailable. The conversation is still available." : findings.length ? "No findings in this category." : "No findings were returned for this repository scan."}</p></div>}
+            <div className="panel-heading"><div><span className="eyebrow">{repo ? "SOURCE EVIDENCE" : "SESSION FINDINGS"}</span><h2>Repository overview</h2></div>
+              {findingsOpen && findingsView === "detailed" && (repo || scanAvailable) && <span className="count">{visibleFindings.length}</span>}
             </div>
-            {shown < visibleFindings.length && <button className="connection-save" type="button" onClick={() => setShown(n => n + 25)}>Show more</button>}
-            {suggestions.size > 0 && <details className="scanner-details">
-              <summary>Suggestions</summary>
-              {Array.from(suggestions, ([group, items]) => <details key={group}>
-                <summary>{group} ({items.length})</summary>
-                <ul>{items.map(f => <li key={f.line_start}>Line {f.line_start} · {f.category}: {f.explanation}</li>)}</ul>
-              </details>)}
-            </details>}
-            {repo && (repo.scanners_ran.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p></details>}
+            <p className="overview-text">{repo?.overview?.trim() || (scanAvailable ? "No repository overview was available for this scan." : "Scan report unavailable. The conversation is still available.")}</p>
+            <div className="overview-discovery">
+              {criticalCount > 0 && <button type="button" className="overview-alert" onClick={() => openFindings("detailed", "critical")}>{criticalCount} critical finding{criticalCount === 1 ? "" : "s"}</button>}
+              {skipped.length > 0 && <details><summary>Skipped checks ({skipped.length})</summary>
+                <ul>{skipped.map((reason, i) => <li key={i}>{reason}</li>)}</ul></details>}
+            </div>
+            <button type="button" className="overview-action" aria-expanded={findingsOpen} aria-controls="findings-section" onClick={() => { setFindingsOpen((open) => !open); setPage(0); }}>View findings →</button>
+
+            {findingsOpen && <div className="findings-section" id="findings-section">
+              <div className="view-switch" role="group" aria-label="Findings view">
+                <button type="button" className={findingsView === "summary" ? "view-option active" : "view-option"} aria-pressed={findingsView === "summary"} onClick={() => { setFindingsView("summary"); setPage(0); }}>Summary</button>
+                <button type="button" className={findingsView === "detailed" ? "view-option active" : "view-option"} aria-pressed={findingsView === "detailed"} onClick={() => { setFindingsView("detailed"); setPage(0); }}>Detailed findings</button>
+              </div>
+
+              {findingsView === "summary" ? <div className="findings-summary">
+                <p>{!repo && !scanAvailable ? "Scan report unavailable. The conversation is still available." : included.length
+                  ? `${included.length} scanner finding${included.length === 1 ? "" : "s"}${skipped.length ? " in a partial scan" : ""}.`
+                  : "No findings were returned for this repository scan."}</p>
+                {severityCounts.length > 0 && <ul className="summary-counts">{severityCounts.map(({ severity, count }) => <li key={severity}><span className={`severity ${severity}`}>{severity}</span><strong>{count}</strong></li>)}</ul>}
+                {summaryTop.length > 0 && <ul className="summary-list">{summaryTop.map((finding, index) => <li key={`${finding.file}:${finding.line_start}:${index}`}><span className={`severity ${finding.severity}`}>{finding.severity}</span> <code>{finding.file}:{finding.line_start}</code><p>{finding.explanation}</p></li>)}</ul>}
+                {criticalCount + highCount > 0 && <p>Highest priority: {criticalCount} critical, {highCount} high severity.</p>}
+                {suggestionTotal > 0 && <p>{suggestionTotal} suggestion{suggestionTotal === 1 ? "" : "s"} are kept separate from scanner findings.</p>}
+                <button type="button" className="connection-save" onClick={() => { setFindingsView("detailed"); setPage(0); }}>Open detailed findings</button>
+              </div> : <>
+                <nav className="finding-filters" aria-label="Filter findings">
+                  {findingFilters.map((filter) => {
+                    const count = included.filter((finding) => matchesFindingFilter(finding, filter.id)).length;
+                    return <button key={filter.id} type="button" className={findingFilter === filter.id ? "finding-filter active" : "finding-filter"} aria-pressed={findingFilter === filter.id} onClick={() => { setFindingFilter(filter.id); setPage(0); }}>{filter.label}<span>{count}</span></button>;
+                  })}
+                </nav>
+                <label className="severity-select">Severity
+                  <select aria-label="Filter by severity" value={severityFilter} onChange={(event) => { setSeverityFilter(event.target.value as SeverityFilter); setPage(0); }}>
+                    {severityFilters.map((filter) => <option key={filter.id} value={filter.id}>{filter.label}</option>)}
+                  </select>
+                </label>
+                <label className="severity-select"><input type="checkbox" checked={showTests} onChange={e => { setShowTests(e.target.checked); setPage(0); }} />Show tests</label>
+                <div className="findings-list">
+                  {pageFindings.length ? pageFindings.map((finding, index) => (
+                    <article className="finding" key={`${finding.file}:${finding.line_start}:${index}`}>
+                      <div className="finding-top"><span className={`severity ${finding.severity}`}>{finding.severity}</span><span className="category">{finding.category}{["complexity", "maintainability", "lint"].includes(finding.category) && " advisory"}{testFile(finding.file) && " · test"}</span></div>
+                      <a className="file-cite" href={`#finding-${currentPage * PAGE_SIZE + index}`}>{finding.file}:{finding.line_start}{finding.line_end !== finding.line_start ? `–${finding.line_end}` : ""}</a>
+                      <p>{finding.explanation}</p>
+                      <pre id={`finding-${currentPage * PAGE_SIZE + index}`}><code>{finding.evidence_snippet}</code></pre>
+                      {finding.category === "complexity" && <div className="complexity"><div><b>Time</b><code>{finding.big_o_time ?? "Estimate unavailable"}</code></div><div><b>Space</b><code>{finding.big_o_space ?? "Estimate unavailable"}</code></div>{finding.what && <p><b>What</b> {finding.what}</p>}{finding.where && <p><b>Where</b> {finding.where}</p>}{finding.how && <p><b>How</b> {finding.how}</p>}{finding.assumptions && <p><b>Assumptions</b> {finding.assumptions}</p>}</div>}
+                    </article>
+                  )) : <div className="empty-state"><span className="empty-rule" /><p>{!repo && !scanAvailable ? "Scan report unavailable. The conversation is still available." : findings.length ? "No findings in this category." : "No findings were returned for this repository scan."}</p></div>}
+                </div>
+                {visibleFindings.length > PAGE_SIZE && <div className="pagination-row">
+                  <span>{firstShown}–{lastShown} of {visibleFindings.length}</span>
+                  <div><button type="button" disabled={currentPage === 0} onClick={() => setPage((value) => Math.max(0, value - 1))}>Previous</button><span>Page {currentPage + 1} of {totalPages}</span><button type="button" disabled={currentPage >= totalPages - 1} onClick={() => setPage((value) => Math.min(totalPages - 1, value + 1))}>Next</button></div>
+                </div>}
+                {suggestions.size > 0 && <details className="scanner-details">
+                  <summary>Suggestions</summary>
+                  {Array.from(suggestions, ([group, items]) => <details key={group}>
+                    <summary>{group} ({items.length})</summary>
+                    <ul>{items.map(f => <li key={f.line_start}>Line {f.line_start} · {f.category}: {f.explanation}{f.big_o_time && ` (Time ${f.big_o_time}${f.big_o_space ? `, Space ${f.big_o_space}` : ""})`}</li>)}</ul>
+                  </details>)}
+                </details>}
+                {repo && (repo.scanners_ran.length > 0) && <details className="scanner-details"><summary>Scanner coverage</summary><p>Ran: {repo.scanners_ran.join(", ") || "None"}</p></details>}
+              </>}
+            </div>}
           </aside>
 
           <section className="chat-panel" aria-label="Repository questions">
             <div className="chat-header"><div><span className="eyebrow">{sessionTitle || "REPOSITORY SESSION"}</span><h2>Ask the code</h2></div><span className="session-state">{sessionId ? "Session saved" : "Ready"}</span></div>
             <div className="chat-body" aria-live="polite">
-              {messages.length === 0 && !answer ? <div className="chat-welcome"><div className="prompt-mark">/</div><h3>Start with a question.</h3><p>Ask what the project does, where a feature lives, or request a focused review.</p><div className="suggestions">{["What does this project implement?", "Review security issues", "Explain the main performance risks"].map((suggestion) => <button key={suggestion} type="button" onClick={() => setQuery(suggestion)}>{suggestion}<span>↗</span></button>)}</div></div> : <>{messages.map((message, index) => <div className={`message ${message.role}`} key={`${message.role}-${index}`}><span>{message.role === "user" ? "YOU" : "REVIEW TEAM"}</span>{message.role === "user" ? <p>{message.content}</p> : <>
+              {messages.length === 0 && !answer ? <div className="chat-welcome"><div className="prompt-mark">/</div><h3>Start with a question.</h3><div className="suggestions">{["What does this project implement?", "Review security issues", "Explain the main performance risks"].map((suggestion) => <button key={suggestion} type="button" disabled={busy || expired} onClick={() => void submitQuestion(suggestion)}>{suggestion}<span>↗</span></button>)}</div></div> : <>{messages.map((message, index) => <div className={`message ${message.role}`} key={`${message.role}-${index}`}><span>{message.role === "user" ? "YOU" : "REVIEW TEAM"}</span>{message.role === "user" ? <p>{message.content}</p> : <>
                 <Markdown skipHtml disallowedElements={["img"]}>{message.content}</Markdown>
+                {message.source === "readme" && <div className="readme-note"><span>From README · not checked against code</span><button type="button" disabled={busy || expired} onClick={() => void submitQuestion(message.question ?? "", "in_depth")}>Search the code</button></div>}
                 {!!message.findings?.length && <details><summary>Answer findings ({message.findings.length})</summary>
                   <ul>{message.findings.map((finding, i) => <li key={i}>
                     <strong>{finding.file}:{finding.line_start}</strong> · {finding.severity}
@@ -709,12 +826,18 @@ export default function App() {
               </>}</div>)}{answer && !messages.some((message) => message.role === "assistant" && message.content === answer) && <div className="message assistant"><span>REVIEW TEAM</span><Markdown skipHtml disallowedElements={["img"]}>{answer}</Markdown></div>}{busy && !answer && <div className="thinking"><i />{step || "Reviewing repository evidence"}</div>}</>}
             </div>
             {expired && <p role="status">Source expired. Analyze the same repository revision or upload the ZIP again, then reopen this conversation.</p>}
-            {busy && reviewController.current && <button type="button" onClick={() => reviewController.current?.abort()}>Cancel review</button>}
-            <label className="severity-select review-mode">Review mode
-              <select value={mode} onChange={event => setMode(event.target.value as Mode)} disabled={busy}>
-                {modes.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-              </select>
-            </label>
+            {busy && reviewController.current && <button className="cancel-review" type="button" onClick={() => reviewController.current?.abort()}>Cancel review</button>}
+            <div className="ask-controls">
+              <div className="depth-switch" role="group" aria-label="Answer depth">
+                <button type="button" className={depth === "quick" ? "depth-option active" : "depth-option"} aria-pressed={depth === "quick"} disabled={busy} onClick={() => setDepth("quick")}>Quick · README</button>
+                <button type="button" className={depth === "in_depth" ? "depth-option active" : "depth-option"} aria-pressed={depth === "in_depth"} disabled={busy} onClick={() => setDepth("in_depth")}>In-depth · Code</button>
+              </div>
+              <label className="review-mode">Review mode
+                <select value={mode} onChange={event => { const next = event.target.value as Mode; setMode(next); if (!["auto", "summary", "qa"].includes(next)) setDepth("in_depth"); }} disabled={busy}>
+                  {modes.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+                </select>
+              </label>
+            </div>
             <form className="ask-form" onSubmit={ask}><textarea aria-label="Ask about this repository" placeholder="Ask about the implementation…" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} disabled={busy || expired} rows={2} /><button className="send-button" aria-label="Send question" type="submit" disabled={expired || busy || !query.trim()}>↑</button><span className="ask-hint">Enter to send · Shift + Enter for new line</span></form>
           </section>
         </section>

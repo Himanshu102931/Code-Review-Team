@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -10,7 +11,7 @@ from pydantic_graph import GraphBuilder, StepContext
 
 from app import store
 from app.agents.models import ModelPlan, make_agent, usage_limits
-from app.agents.prompts import SYSTEM_PROMPT, wrap_untrusted
+from app.agents.prompts import QUICK_PROMPT, SYSTEM_PROMPT, wrap_untrusted
 from app.agents.router import classify_request
 from app.auth import AuthContext
 from app.repo.indexer import SEARCH_STOPWORDS, search_repo
@@ -20,6 +21,7 @@ from app.schemas import AskRequest, AskResponse, Finding, ReviewMode, Telemetry
 
 EmitEvent = Callable[[str, dict[str, object]], Awaitable[None]]
 HistoryEntry = tuple[str, str]
+logger = logging.getLogger("code_review_team")
 DECLARATION_FILES = EXTENSIONLESS_CONFIG_FILES | {
     "pyproject.toml",
     "setup.cfg",
@@ -51,6 +53,23 @@ def _factual_question(query: str) -> bool:
     if any(signal in lowered for signal in _REVIEW_SIGNALS):
         return False
     return "?" in lowered or lowered.startswith(_FACTUAL_OPENERS)
+
+
+_EXPLICIT_CODE_SIGNALS = (
+    "review", "audit", "bug", "security", "vulnerab", "risk", "exploit",
+    "insecure", "complexity", "big-o", "big o", "performance", "full report",
+    "scan", "check the code", "search the code", "in-depth", "in depth",
+    "finding", "find ", "identify ", "detect ", "fix ", "improve", "refactor",
+    "lint", "error", "issue", "citation", "evidence", "scanner",
+)
+_QUICK_README_CHARS = 6_000
+
+
+def _needs_code_evidence(query: str, mode: ReviewMode | None) -> bool:
+    lowered = " ".join(query.lower().split())
+    if mode is not None and mode not in {ReviewMode.SUMMARY, ReviewMode.QA}:
+        return True
+    return any(signal in lowered for signal in _EXPLICIT_CODE_SIGNALS)
 
 
 class Dismissal(BaseModel):
@@ -692,12 +711,125 @@ async def _run_specialist(
     return result.output, plan, result
 
 
+def _quick_context(repo: IngestedRepo, report: StaticReport) -> str:
+    """Bounded, redacted README evidence plus file names; no source code analysis."""
+    readmes = sorted(
+        (p for p in repo.files if Path(p).name.lower().startswith("readme")),
+        key=lambda path: (path.count("/"), len(path), path),
+    )
+    root = repo.root.resolve()
+    sections: list[str] = []
+    if readmes:
+        relative = readmes[0]
+        path = (repo.root / relative).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            with path.open("rb") as source:
+                raw = source.read(40_000)
+            text = raw.decode("utf-8", errors="replace")
+            excerpt = report.redactor.redact_file(text[:_QUICK_README_CHARS], relative, 1)
+            sections.append(f"{relative}:\n{excerpt}")
+    else:
+        sections.append("No README documentation was found in this repository.")
+    inventory = "\n".join(f"- {name}" for name in repo.files[:100])
+    sections.append(f"Repository file names:\n{inventory[:2000]}")
+    return "\n\n".join(sections)
+
+
+def _persist_exchange(
+    input_data: ReviewInput, query: str, answer: str, findings: list[Finding]
+) -> str:
+    session_id = input_data.request.session_id
+    try:
+        if session_id is None:
+            session_id = store.create_session(
+                input_data.auth.key_id,
+                input_data.repo.repo_id,
+                query[:80],
+            )
+        store.append_exchange(session_id, input_data.auth.key_id, query, answer, findings)
+    except store.SessionExpiredError:
+        raise
+    except FileNotFoundError:
+        if (
+            input_data.request.session_id
+            and input_data.session_updated_at is not None
+            and store.is_session_expired(input_data.session_updated_at)
+        ):
+            raise store.SessionExpiredError("Session expired") from None
+        session_id = store.create_session(
+            input_data.auth.key_id,
+            input_data.repo.repo_id,
+            query[:80],
+        )
+        store.append_exchange(session_id, input_data.auth.key_id, query, answer, findings)
+    return session_id
+
+
+async def _quick_readme_answer(
+    input_data: ReviewInput,
+    report: StaticReport,
+    query: str,
+    scan_ms: int,
+) -> AskResponse:
+    """One fast model call over bounded, redacted README evidence; no router or code scan."""
+    started = time.perf_counter()
+    await input_data.emit("step", {"name": "quick_readme"})
+    agent, plan = make_agent(str, input_data.auth, "quick", QUICK_PROMPT)
+    context = _quick_context(input_data.repo, report)
+    prompt = (
+        f"User request:\n{wrap_untrusted('user request', query)}\n"
+        f"Documentation:\n{wrap_untrusted('repository documentation', context)}"
+    )
+    await input_data.emit("metric", {"llm_call": 1})
+    try:
+        result = await agent.run(
+            report.redactor.redact(prompt), usage_limits=usage_limits()
+        )
+    finally:
+        await plan.close()
+    model_ms = int((time.perf_counter() - started) * 1000)
+    answer = report.redactor.redact(str(result.output).strip())
+    calls, tokens_in, tokens_out = _result_usage(result)
+    session_id = _persist_exchange(input_data, query, answer, [])
+    logger.info(
+        "review timing: depth=quick mode=summary scan_ms=%s model_ms=%s calls=%s",
+        scan_ms,
+        model_ms,
+        calls,
+    )
+    return AskResponse(
+        mode=ReviewMode.SUMMARY,
+        answer=answer,
+        findings=[],
+        telemetry=Telemetry(
+            latency_ms=int((time.perf_counter() - input_data.started_at) * 1000),
+            llm_calls=calls,
+            cache_hit=input_data.cache_hit or report.cache_hit,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            model_used=_result_model_names(result),
+            filters_applied=list(input_data.repo.filters_applied),
+            scanners_ran=report.scanners_ran,
+            scanners_skipped=report.scanners_skipped,
+        ),
+        session_id=session_id,
+        answer_source="readme",
+    )
+
+
 async def _review(input_data: ReviewInput) -> AskResponse:
+    scan_started = time.perf_counter()
     await input_data.emit("step", {"name": "static_scan"})
     report = await asyncio.to_thread(run_static_checks, input_data.repo)
     if "gitleaks" not in report.scanners_ran:
         raise ValueError("AI review requires a successful Gitleaks scan. Check skipped checks.")
     query = report.redactor.redact(input_data.request.query)
+    scan_ms = int((time.perf_counter() - scan_started) * 1000)
+    if input_data.request.depth == "quick" and not _needs_code_evidence(
+        query, input_data.request.mode
+    ):
+        return await _quick_readme_answer(input_data, report, query, scan_ms)
+    routing_started = time.perf_counter()
     await input_data.emit("step", {"name": "routing"})
     model_used: list[str] = []
     if input_data.request.mode is not None:
@@ -714,6 +846,8 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             mode = ReviewMode.SUMMARY
         calls, tokens_in, tokens_out = _result_usage(router_result)
         model_used.extend(_result_model_names(router_result))
+    routing_ms = int((time.perf_counter() - routing_started) * 1000)
+    model_started = time.perf_counter()
     outputs: list[AnalysisResult] = []
 
     if mode == ReviewMode.FULL_REVIEW:
@@ -874,45 +1008,17 @@ async def _review(input_data: ReviewInput) -> AskResponse:
             not in confirmed_warning_keys | dismissed_warning_keys
         ]
         answer = _security_answer(report, findings, dismissed, unresolved)
+    model_ms = int((time.perf_counter() - model_started) * 1000)
+    logger.info(
+        "review timing: depth=in_depth mode=%s scan_ms=%s routing_ms=%s model_ms=%s calls=%s",
+        mode.value,
+        scan_ms,
+        routing_ms,
+        model_ms,
+        calls,
+    )
     # Persist the exchange: explicit session, or create one so the caller can follow up.
-    session_id = input_data.request.session_id
-    try:
-        if session_id is None:
-            session_id = store.create_session(
-                input_data.auth.key_id,
-                input_data.repo.repo_id,
-                query[:80],
-            )
-        store.append_exchange(
-            session_id,
-            input_data.auth.key_id,
-            query,
-            answer,
-            findings,
-        )
-    except store.SessionExpiredError:
-        raise
-    except FileNotFoundError:
-        # Session vanished mid-request (deleted concurrently): start a fresh one.
-        # If the known session is now past retention, fail closed as expired.
-        if (
-            input_data.request.session_id
-            and input_data.session_updated_at is not None
-            and store.is_session_expired(input_data.session_updated_at)
-        ):
-            raise store.SessionExpiredError("Session expired") from None
-        session_id = store.create_session(
-            input_data.auth.key_id,
-            input_data.repo.repo_id,
-            query[:80],
-        )
-        store.append_exchange(
-            session_id,
-            input_data.auth.key_id,
-            query,
-            answer,
-            findings,
-        )
+    session_id = _persist_exchange(input_data, query, answer, findings)
     telemetry = Telemetry(
         latency_ms=int((time.perf_counter() - input_data.started_at) * 1000),
         llm_calls=calls,
@@ -930,6 +1036,7 @@ async def _review(input_data: ReviewInput) -> AskResponse:
         findings=findings,
         telemetry=telemetry,
         session_id=session_id,
+        answer_source="code",
     )
 
 
